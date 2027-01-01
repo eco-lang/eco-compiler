@@ -1,6 +1,6 @@
 module Compiler.GenerateMlir.Expr exposing
     ( ExprResult
-    , generateExpr, unscopedTailCallError
+    , generateExpr, generateVarGlobal, unscopedTailCallError
     , coerceResultToType
     , createDummyValue
     , enterLetChain
@@ -77,7 +77,7 @@ after the case.
 
 # Expression Generation
 
-@docs generateExpr, unscopedTailCallError
+@docs generateExpr, generateVarGlobal, unscopedTailCallError
 
 
 # Boxing and Coercion
@@ -477,8 +477,8 @@ generateExpr ctx0 expr =
                     in
                     emptyResult ctx varName varType
 
-        Mono.MonoVarGlobal _ specId monoType ->
-            generateVarGlobal ctx specId monoType
+        Mono.MonoVarGlobal _ specId _ ->
+            generateVarGlobal ctx specId
 
         Mono.MonoVarKernel _ kernelPrefix home name monoType ->
             generateVarKernel ctx kernelPrefix home name monoType
@@ -777,7 +777,7 @@ generateConstThunkRef ctx sig body =
 
 {-| Generates a reference to a global specialization as a value.
 
-The arity comes from the specialization's signature, because `monoType` can be
+The arity comes from the specialization's signature, because the type of the reference can be
 a type variable even when the global is a function. A global with parameters
 becomes an `eco.papCreate` with no captures. A global with none is looked up in
 the context's `constants` table, which can say that its value is the null word
@@ -788,8 +788,8 @@ table is an `eco.call` with no arguments. The table changes only references made
 here: the global's own function is still emitted.
 
 -}
-generateVarGlobal : Ctx.Context -> Mono.SpecId -> Mono.MonoType -> ExprResult
-generateVarGlobal ctx specId monoType =
+generateVarGlobal : Ctx.Context -> Mono.SpecId -> ExprResult
+generateVarGlobal ctx specId =
     let
         ( var, ctx1 ) =
             Ctx.freshVar ctx
@@ -3194,7 +3194,7 @@ tryDecodeFusionWithBindings ctx bindings body =
                         decoderExpr =
                             Mono.MonoVarLocal (MonoTraverse.pathRoot path) Mono.MUnit
                     in
-                    case BFReify.reifyDecoder ctx.tables.keys Set.empty scope decoderExpr of
+                    case BFReify.reifyDecoder ctx.tables.globals Set.empty scope decoderExpr of
                         Just foundNode ->
                             let
                                 ( bindingOps, ctx0 ) =
@@ -3205,7 +3205,7 @@ tryDecodeFusionWithBindings ctx bindings body =
                                     compiledLets ctx ctx0 (List.map Tuple.first bindings) (List.map Tuple.second bindings)
 
                                 decoderNode =
-                                    BFReify.reifyDecoder ctx.tables.keys compiled scope decoderExpr
+                                    BFReify.reifyDecoder ctx.tables.globals compiled scope decoderExpr
                                         |> Maybe.withDefault foundNode
 
                                 ( bytesOps, bytesArgsWithTypes, ctx1 ) =
@@ -3255,7 +3255,7 @@ call stays a kernel call.
 resolveDecoderNode : Ctx.Context -> Ctx.Context -> List Mono.MonoExpr -> Mono.MonoExpr -> Maybe ( BFReify.DecoderNode, Ctx.Context )
 resolveDecoderNode before after args decoderExpr =
     if before.ecoConfig.bytesFusion.decode then
-        case BFReify.reifyDecoder before.tables.keys Set.empty before.fusionScope decoderExpr of
+        case BFReify.reifyDecoder before.tables.globals Set.empty before.fusionScope decoderExpr of
             Just node ->
                 let
                     compiled : Set.Set Name.Name
@@ -3263,7 +3263,7 @@ resolveDecoderNode before after args decoderExpr =
                         compiledLets before after [] args
                 in
                 Just
-                    ( BFReify.reifyDecoder before.tables.keys compiled before.fusionScope decoderExpr
+                    ( BFReify.reifyDecoder before.tables.globals compiled before.fusionScope decoderExpr
                         |> Maybe.withDefault node
                     , Ctx.reuseLets compiled after
                     )
@@ -3382,7 +3382,7 @@ tryEncoderFusionWithBindings ctx accumulated encoderExpr =
             in
             case
                 if ctx.ecoConfig.bytesFusion.enabled then
-                    BFReify.reifyEncoderWith ctx.tables.inlineBodies ctx.tables.keys scope encoderExpr
+                    BFReify.reifyEncoderWith ctx.tables.inlineBodies ctx.tables.globals scope encoderExpr
 
                 else
                     Nothing
@@ -3519,8 +3519,8 @@ tryBytesEncodeFusion ctx func args =
 -}
 globalBytesFunction : Ctx.Context -> Int -> Maybe String
 globalBytesFunction ctx specId =
-    case Reads.inSlice specId ctx.tables.keys of
-        Just ( Mono.Global (ModuleName.Canonical pkg moduleName) name, _ ) ->
+    case Reads.inSlice specId ctx.tables.globals of
+        Just (Mono.Global (ModuleName.Canonical pkg moduleName) name) ->
             if pkg == Pkg.bytes && moduleName == "Bytes.Encode" && name == "encode" then
                 Just "encode"
 
@@ -4254,15 +4254,15 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
 
                 maybeCoreInfo : Maybe ( String, String )
                 maybeCoreInfo =
-                    case Reads.inSlice specId ctx.tables.keys of
-                        Just ( Mono.Global (ModuleName.Canonical pkg moduleName) name, _ ) ->
+                    case Reads.inSlice specId ctx.tables.globals of
+                        Just (Mono.Global (ModuleName.Canonical pkg moduleName) name) ->
                             if pkg == Pkg.core then
                                 Just ( coreIntrinsicHome moduleName, name )
 
                             else
                                 Nothing
 
-                        Just ( Mono.Accessor _, _ ) ->
+                        Just (Mono.Accessor _) ->
                             Nothing
 
                         Nothing ->

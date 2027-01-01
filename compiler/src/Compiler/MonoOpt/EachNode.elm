@@ -17,6 +17,7 @@ a part of the program, a node for which something was not loaded stays as it was
 import Array exposing (Array)
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Reads as Reads
+import Compiler.IR.Mono.Registry as Registry
 
 
 {-| Returns the graph with each node replaced by what `f` makes of it.
@@ -35,7 +36,7 @@ mapWithKey f (Mono.MonoGraph g) =
         { g
             | nodes =
                 Array.indexedMap
-                    (\specId -> Maybe.map (f (Array.get specId g.registry.reverseMapping |> Maybe.andThen identity)))
+                    (\specId -> Maybe.map (\node -> f (Registry.lookupSpecKey specId g.registry) node))
                     g.nodes
         }
 

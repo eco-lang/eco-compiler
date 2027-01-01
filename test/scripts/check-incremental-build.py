@@ -54,6 +54,7 @@ import sys
 import time
 
 import facts_files
+from small_edits_common import fell_back
 
 # An optimized build keeps caches only when it is asked to (the setting `incremental`), and this gate is about them.
 os.environ["ECO_INCREMENTAL"] = "1"
@@ -83,7 +84,7 @@ def state_payload(project):
                     header = f.read(112)
                     if header[:4] == b"ECUK" and int.from_bytes(header[8:12], "little") == 2:
                         payload = f.read()
-                        if b"definitions 1" not in payload[:16]:
+                        if b"definitions " not in payload[:16]:
                             found.append(payload)
     return found[0] if len(found) == 1 else None
 
@@ -146,6 +147,9 @@ class Gate:
             self.failures += 1
             print(f"FAIL {tag}: the compiler exited {rc} (see {self.out}/{tag}.log)", flush=True)
             return None, 0, counts
+        if eco is None and fell_back(text):
+            self.failures += 1
+            print(f"FAIL {tag}: it did not use the stored state file to the end: {fell_back(text)}", flush=True)
         if eco is None and counts.get("fallback") != 0:
             self.failures += 1
             print(f"FAIL {tag}: ASKED fallback={counts.get('fallback', 'missing')}, so ImportUse.elm misses a name that a module asks an import for", flush=True)

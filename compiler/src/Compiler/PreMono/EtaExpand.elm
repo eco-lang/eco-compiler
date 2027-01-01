@@ -1,6 +1,8 @@
 module Compiler.PreMono.EtaExpand exposing
     ( Metrics, emptyMetrics
     , run, runWith, runWithFacts
+    , Beside, nothingBeside, besideOf, functionsOf, unsaid
+    , Tables, tablesOf, runWithTables
     )
 
 {-| A definition can be written with fewer parameters than its type has arrows,
@@ -73,6 +75,8 @@ rewrite for its metrics.
 
 @docs Metrics, emptyMetrics
 @docs run, runWith, runWithFacts
+@docs Beside, nothingBeside, besideOf, functionsOf, unsaid
+@docs Tables, tablesOf, runWithTables
 
 -}
 
@@ -86,6 +90,7 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Kernel.Facts as KernelFacts
 import Compiler.IR.Runtime.HeapLimits as HeapLimits
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.IR.Typed.Stub as Stub
 import Compiler.PreMono.AssignMVarIds as AssignMVarIds
 import Compiler.PreMono.EntryPrep as EntryPrep
 import Compiler.PreMono.Fresh as Fresh
@@ -264,10 +269,112 @@ runWithFacts :
     -> TOpt.GlobalGraph TypeIds.MVarId
     -> { graph : TOpt.GlobalGraph TypeIds.MVarId, state : AssignMVarIds.GlobalMVarState, metrics : Metrics, facts : TOpt.Global -> List Int }
 runWithFacts perDefinition cfg state graph =
+    runWithTables (tablesOf nothingBeside cfg graph) perDefinition cfg state graph
+
+
+{-| What the pass has to know of the definitions whose bodies are not loaded
+(`AssignMVarIds.Outside`): the `Callee` of each as its body is written, and its number of
+parameters after this pass. A constructor, and a definition whose body is one leaf, has a
+node in the graph and is not in here.
+-}
+type alias Beside =
+    { callees : List ( TOpt.Global, Callee )
+    , after : List ( TOpt.Global, Int )
+    }
+
+
+nothingBeside : Beside
+nothingBeside =
+    { callees = [], after = [] }
+
+
+{-| Returns what the pass has to know of these definitions, given the number of parameters
+after the pass of those that the stub does not say it of: a definition that declares more
+parameters than its body writes is expanded or not by what the body does. `Err` has the
+first one of which that is not given.
+-}
+besideOf : (TOpt.Global -> Maybe Int) -> AssignMVarIds.Outside TypeIds.MVarId -> Result TOpt.Global Beside
+besideOf afterOf outside =
+    let
+        add : ( TOpt.Global, Can.Type TypeIds.MVarId, Callee ) -> Result TOpt.Global Beside -> Result TOpt.Global Beside
+        add (( g, _, callee ) as definition) =
+            Result.andThen
+                (\acc ->
+                    let
+                        known : Maybe Int
+                        known =
+                            if isSaid definition then
+                                Just callee.arity
+
+                            else
+                                afterOf g
+                    in
+                    case known of
+                        Just after ->
+                            Ok { callees = ( g, callee ) :: acc.callees, after = ( g, after ) :: acc.after }
+
+                        Nothing ->
+                            Err g
+                )
+    in
+    Dict.foldl (\g shape acc -> List.foldl add acc (functionsOf g shape)) (Ok nothingBeside) outside
+
+
+{-| Returns the definitions of a node of which its stub does not say how many parameters they
+have after the pass.
+-}
+unsaid : TOpt.Global -> Stub.Shape TypeIds.MVarId -> List TOpt.Global
+unsaid g shape =
+    functionsOf g shape
+        |> List.filterMap
+            (\(( named, _, _ ) as definition) ->
+                if isSaid definition then
+                    Nothing
+
+                else
+                    Just named
+            )
+
+
+{-| Tells whether the pass cannot change the number of parameters of a definition: it writes
+as many as its type has.
+-}
+isSaid : ( TOpt.Global, Can.Type TypeIds.MVarId, Callee ) -> Bool
+isSaid ( _, tipe, callee ) =
+    declaredArity tipe <= callee.arity
+
+
+{-| Returns the definitions with a body in a node that `buildIndex` has an entry for, each
+with its type and its `Callee`. The values of a cycle have none.
+-}
+functionsOf : TOpt.Global -> Stub.Shape TypeIds.MVarId -> List ( TOpt.Global, Can.Type TypeIds.MVarId, Callee )
+functionsOf ((TOpt.Global home _) as g) shape =
+    case shape of
+        Stub.Body definition ->
+            [ ( g, definition.tipe, definition.callee ) ]
+
+        Stub.Group cycle ->
+            List.map (\member -> ( TOpt.Global home member.name, member.tipe, member.callee )) cycle.functions
+
+        Stub.Whole _ ->
+            []
+
+
+{-| What the pass looks up of the whole program: of each global its number of parameters before the pass, in `written`, and after it,
+in `after`, and in both the cost of its body, that of an alias and whether it is a constructor.
+-}
+type Tables
+    = Tables { written : Gate, after : Gate }
+
+
+{-| Returns the tables of a program, from a graph without the definitions that `beside` is about.
+-}
+tablesOf : Beside -> Config.InlineConfig -> TOpt.GlobalGraph TypeIds.MVarId -> Tables
+tablesOf beside cfg graph =
     let
         index : Kv TOpt.Global Callee
         index =
-            buildIndex graph
+            List.foldl (\( g, callee ) acc -> Kv.insert g callee acc) (buildIndex graph) beside.callees
 
         -- Syntactic arities, straight off the graph.
         gate0 : Gate
@@ -282,7 +389,30 @@ runWithFacts perDefinition cfg state graph =
         -- The arity each definition is predicted to have after this pass.
         gate1 : Gate
         gate1 =
-            { gate0 | arity = buildPostArity gate0 graph }
+            { gate0 | arity = List.foldl (\( g, after ) acc -> Kv.insert g after acc) (buildPostArity gate0 graph) beside.after }
+    in
+    Tables { written = gate0, after = gate1 }
+
+
+{-| Does what `runWithFacts` does, for a graph that is the whole program or some nodes of it, with the tables of the program.
+The nodes come out as in the whole program.
+-}
+runWithTables :
+    Tables
+    -> Bool
+    -> Config.InlineConfig
+    -> AssignMVarIds.GlobalMVarState
+    -> TOpt.GlobalGraph TypeIds.MVarId
+    -> { graph : TOpt.GlobalGraph TypeIds.MVarId, state : AssignMVarIds.GlobalMVarState, metrics : Metrics, facts : TOpt.Global -> List Int }
+runWithTables (Tables tables) perDefinition cfg state graph =
+    let
+        gate0 : Gate
+        gate0 =
+            tables.written
+
+        gate1 : Gate
+        gate1 =
+            tables.after
 
         ctx0 : Ctx
         ctx0 =
@@ -360,7 +490,8 @@ rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
                     if moduleAllowed c.only g then
                         rewriteNode
                             { c
-                                | who =
+                                | state = AssignMVarIds.enter g c.state
+                                , who =
                                     if c.reportOn then
                                         key
 
@@ -1489,14 +1620,10 @@ cheapDecider ctx decider =
 -- ============================================================================
 
 
-{-| What the cheapness gate needs to know about a global before rewriting: the
-number of parameters it is written with, or of arguments for a constructor, and
-the size of its body as `cost` measures it.
+{-| What the cheapness gate needs to know about a global before rewriting. The stub of a module has it too, so it is worked out in one place.
 -}
 type alias Callee =
-    { arity : Int
-    , cost : Int
-    }
+    Stub.Callee
 
 
 {-| The per-global facts the cheapness gate and the merge read, built before
@@ -1546,10 +1673,10 @@ buildIndex (TOpt.GlobalGraph nodes _ _ _) =
         (\g node acc ->
             case node of
                 TOpt.Define e _ _ ->
-                    Kv.insert g (calleeOfBody e) acc
+                    Kv.insert g (Stub.calleeOf e) acc
 
                 TOpt.TrackedDefine _ e _ _ ->
-                    Kv.insert g (calleeOfBody e) acc
+                    Kv.insert g (Stub.calleeOf e) acc
 
                 TOpt.Ctor _ arity _ ->
                     Kv.insert g { arity = arity, cost = 1 } acc
@@ -1565,10 +1692,10 @@ buildIndex (TOpt.GlobalGraph nodes _ _ _) =
                         (\def inner ->
                             case def of
                                 TOpt.Def _ name body _ ->
-                                    Kv.insert (TOpt.Global home name) (calleeOfBody body) inner
+                                    Kv.insert (TOpt.Global home name) (Stub.calleeOf body) inner
 
                                 TOpt.TailDef _ name args body _ _ ->
-                                    Kv.insert (TOpt.Global home name) { arity = List.length args, cost = cost body } inner
+                                    Kv.insert (TOpt.Global home name) { arity = List.length args, cost = Stub.cost body } inner
                         )
                         acc
                         funcDefs
@@ -1713,14 +1840,14 @@ buildAliasCost (TOpt.GlobalGraph nodes _ _ _) =
             case node of
                 TOpt.Define e _ _ ->
                     if isKernelAlias e then
-                        Kv.insert g (cost e) acc
+                        Kv.insert g (Stub.cost e) acc
 
                     else
                         acc
 
                 TOpt.TrackedDefine _ e _ _ ->
                     if isKernelAlias e then
-                        Kv.insert g (cost e) acc
+                        Kv.insert g (Stub.cost e) acc
 
                     else
                         acc
@@ -1730,117 +1857,6 @@ buildAliasCost (TOpt.GlobalGraph nodes _ _ _) =
         )
         Kv.empty
         nodes
-
-
-{-| Returns the `Callee` of a definition body: a lambda's parameter count and
-the cost of its inner body, or arity 0 and the whole body's cost for a bare
-value.
--}
-calleeOfBody : TOpt.Expr TypeIds.MVarId -> Callee
-calleeOfBody expr =
-    case expr of
-        TOpt.Function _ ps body _ ->
-            { arity = List.length ps, cost = cost body }
-
-        TOpt.TrackedFunction _ ps body _ ->
-            { arity = List.length ps, cost = cost body }
-
-        _ ->
-            -- Arity 0 in the syntactic table; calls are merged into it only
-            -- if `buildPostArity` predicts that it will expand.
-            { arity = 0, cost = cost expr }
-
-
-{-| Returns a size estimate of an expression, the measure `etaThreshold` bounds:
-a fixed weight per node kind plus the cost of its parts, and 1 for a leaf.
--}
-cost : TOpt.Expr TypeIds.MVarId -> Int
-cost expr =
-    case expr of
-        TOpt.List _ items _ ->
-            3 + sumBy cost items
-
-        TOpt.Function _ _ body _ ->
-            5 + cost body
-
-        TOpt.TrackedFunction _ _ body _ ->
-            5 + cost body
-
-        TOpt.Call _ func args _ ->
-            5 + cost func + sumBy cost args
-
-        TOpt.TailCall _ args _ ->
-            5 + sumBy (\( _, e ) -> cost e) args
-
-        TOpt.If branches final _ ->
-            2 + sumBy (\( c, t ) -> cost c + cost t) branches + cost final
-
-        TOpt.Let _ def body _ ->
-            2 + costDef def + cost body
-
-        TOpt.Destruct _ body _ ->
-            2 + cost body
-
-        TOpt.Case _ _ decider branches _ ->
-            3 + costDecider decider + sumBy (\( _, e ) -> cost e) branches
-
-        TOpt.Access inner _ _ _ ->
-            1 + cost inner
-
-        TOpt.Update _ inner fields _ ->
-            3 + Dict.foldl (\_ e a -> a + cost e) (cost inner) fields
-
-        TOpt.Record fields _ ->
-            3 + CoreDict.foldl (\_ e a -> a + cost e) 0 fields
-
-        TOpt.TrackedRecord _ fields _ ->
-            3 + Dict.foldl (\_ e a -> a + cost e) 0 fields
-
-        TOpt.Tuple _ a b rest _ ->
-            3 + cost a + cost b + Maybe.unwrap 0 cost rest
-
-        _ ->
-            1
-
-
-{-| Returns the `cost` of a decision tree: 1 for each `Chain` or `FanOut` node,
-1 for each test of a `Chain`, 1 for each `Jump` leaf, and the `cost` of each
-`Inline` leaf.
--}
-costDecider : TOpt.Decider (TOpt.Choice TypeIds.MVarId) -> Int
-costDecider decider =
-    case decider of
-        TOpt.Leaf (TOpt.Inline e) ->
-            cost e
-
-        TOpt.Leaf (TOpt.Jump _) ->
-            1
-
-        TOpt.Chain tests ok ko ->
-            1 + List.length (NE.toList tests) + costDecider ok + costDecider ko
-
-        TOpt.FanOut _ branches fallback ->
-            1 + sumBy (\( _, d ) -> costDecider d) (NE.toList branches) + costDecider fallback
-
-
-{-| Returns the `cost` of a `let` definition's bound expression or body.
--}
-costDef : TOpt.Def TypeIds.MVarId -> Int
-costDef def =
-    case def of
-        TOpt.Def _ _ bound _ ->
-            cost bound
-
-        TOpt.TailDef _ _ _ body _ _ ->
-            cost body
-
-
-{-| Returns the sum of `f` over a list.
--}
-sumBy : (a -> Int) -> List a -> Int
-sumBy f =
-    List.foldl (\x acc -> acc + f x) 0
-
 
 
 -- ============================================================================

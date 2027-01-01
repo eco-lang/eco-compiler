@@ -35,12 +35,13 @@ import Compiler.Facts.GivenRows as GivenRows
 import Compiler.IR.Mono as Mono exposing (MonoExpr(..), MonoGraph(..), MonoNode(..), SpecId)
 import Compiler.IR.Mono.Loaded exposing (Loaded)
 import Compiler.IR.Mono.Reads as Reads
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.MonoOpt.InlineCensus as InlineCensus
 import Compiler.MonoOpt.InlineSimplify as InlineSimplify
 import Data.BitSet as BitSet exposing (BitSet)
-import Data.Graph as Graph
+import Data.Graph.Cycles as Cycles
 import Dict exposing (Dict)
 import Set
 
@@ -108,7 +109,7 @@ optimize rows inlineConfig graph =
                     -- as they are now, and those of the others as the rows have them, which are there for the whole program.
                     { summaries = GivenRows.tableOf (Reads.loadedOf graph) "inline summary" (\() -> summariesOf inlineConfig rNodes) .summaries rows
                     , recursive = Reads.setFromAll (Reads.tablesOf graph) "recursive" (recursiveBeside rows rNodes callEdges)
-                    , names = Reads.fromRegistry registry "name" registry.reverseMapping
+                    , names = Reads.fromRegistry registry "name" (Registry.globals registry)
                     }
 
                  else
@@ -224,7 +225,7 @@ registry's row of each.
 type alias Tables =
     { summaries : Reads.SpecTable InlineSimplify.Summary
     , recursive : Reads.SpecSet
-    , names : Reads.SpecTable ( Mono.Global, Mono.MonoType )
+    , names : Reads.SpecTable Mono.Global
     }
 
 
@@ -247,7 +248,7 @@ tablesFrom : Reads.Loaded -> Array (Maybe InlineSimplify.Summary) -> Array (Mayb
 tablesFrom loaded summaries nodes callEdges registry =
     { summaries = Reads.fromAll loaded "inline summary" summaries
     , recursive = Reads.setFromAll (Reads.wholeOnly loaded) "recursive" (recursiveSpecs nodes callEdges)
-    , names = Reads.fromRegistry registry "name" registry.reverseMapping
+    , names = Reads.fromRegistry registry "name" (Registry.globals registry)
     }
 
 
@@ -607,8 +608,8 @@ bare whitelist or blacklist name means: `author/project` for an application.
 -}
 rootPackageOf : Mono.SpecializationRegistry -> Mono.MainInfo -> String
 rootPackageOf registry (Mono.StaticMain mainId) =
-    case Array.get mainId registry.reverseMapping |> Maybe.andThen identity of
-        Just ( Mono.Global (ModuleName.Canonical ( author, project ) _) _, _ ) ->
+    case Registry.globalAt mainId registry of
+        Just (Mono.Global (ModuleName.Canonical ( author, project ) _) _) ->
             author ++ "/" ++ project
 
         _ ->
@@ -632,14 +633,14 @@ unmatchedBareNames inlineConfig (MonoGraph { main, registry }) =
             Array.foldl
                 (\entry acc ->
                     case entry of
-                        Just ( Mono.Global (ModuleName.Canonical ( author, project ) moduleName) name, _ ) ->
+                        Just (Mono.Global (ModuleName.Canonical ( author, project ) moduleName) name) ->
                             Set.insert ( author ++ "/" ++ project, moduleName, name ) acc
 
                         _ ->
                             acc
                 )
                 Set.empty
-                registry.reverseMapping
+                (Registry.globals registry)
 
         otherPackages moduleName name =
             Set.foldl
@@ -726,124 +727,35 @@ self-edge included. Only edges between live specializations count, those whose e
 recursiveSpecs : Array (Maybe a) -> Array (Maybe (List SpecId)) -> BitSet
 recursiveSpecs nodes edges =
     let
-        specIds : List SpecId
-        specIds =
-            Array.foldl
-                (\maybeNode ( specId, acc ) ->
-                    case maybeNode of
-                        Just _ ->
-                            ( specId + 1, specId :: acc )
+        -- One that is not live leads nowhere, so no cycle goes through it and an edge to it does not count.
+        found : BitSet
+        found =
+            Cycles.cycles
+                (Array.indexedMap
+                    (\specId maybeNode ->
+                        case maybeNode of
+                            Just _ ->
+                                Array.get specId edges |> Maybe.andThen identity |> Maybe.withDefault []
 
-                        Nothing ->
-                            ( specId + 1, acc )
+                            Nothing ->
+                                []
+                    )
+                    nodes
                 )
-                ( 0, [] )
-                nodes
-                |> Tuple.second
-                |> List.reverse
-
-        n : Int
-        n =
-            List.length specIds
-
-        indexToSpecId : Array SpecId
-        indexToSpecId =
-            Array.fromList specIds
-
-        idToIndex : Dict SpecId Int
-        idToIndex =
-            List.foldl
-                (\( idx, specId ) acc -> Dict.insert specId idx acc)
-                Dict.empty
-                (List.indexedMap Tuple.pair specIds)
-
-        -- Live nodes are numbered densely in order, as in `idToIndex`, so
-        -- `idx` is the running count of live nodes before this one.
-        buildResult =
-            Array.foldl
-                (\maybeNode ( specId, idx, acc ) ->
-                    case maybeNode of
-                        Nothing ->
-                            ( specId + 1, idx, acc )
-
-                        Just _ ->
-                            let
-                                neighborSpecIds =
-                                    Array.get specId edges
-                                        |> Maybe.andThen identity
-                                        |> Maybe.withDefault []
-
-                                neighborIdxs =
-                                    List.filterMap
-                                        (\sid -> Dict.get sid idToIndex)
-                                        neighborSpecIds
-
-                                hasSelfLoop =
-                                    List.member idx neighborIdxs
-
-                                newFwd =
-                                    Dict.insert idx neighborIdxs acc.fwd
-
-                                newTrans =
-                                    List.foldl
-                                        (\target t ->
-                                            let
-                                                existing =
-                                                    Dict.get target t |> Maybe.withDefault []
-                                            in
-                                            Dict.insert target (idx :: existing) t
-                                        )
-                                        acc.trans
-                                        neighborIdxs
-
-                                newSelfLoops =
-                                    if hasSelfLoop then
-                                        BitSet.insert idx acc.selfLoops
-
-                                    else
-                                        acc.selfLoops
-                            in
-                            ( specId + 1, idx + 1, { fwd = newFwd, trans = newTrans, selfLoops = newSelfLoops } )
-                )
-                ( 0, 0, { fwd = Dict.empty, trans = Dict.empty, selfLoops = BitSet.emptyWithSize n } )
-                nodes
-                |> (\( _, _, result ) -> result)
-
-        fwdArray : Array (List Int)
-        fwdArray =
-            Array.initialize n (\i -> Dict.get i buildResult.fwd |> Maybe.withDefault [])
-
-        transArray : Array (List Int)
-        transArray =
-            Array.initialize n (\i -> Dict.get i buildResult.trans |> Maybe.withDefault [])
-
-        sccsInt : List (Graph.SCC Int)
-        sccsInt =
-            Graph.stronglyConnCompInt
-                { fwd = fwdArray
-                , trans = transArray
-                , selfLoops = buildResult.selfLoops
-                , size = n
-                }
     in
-    List.foldl
-        (\scc acc ->
-            case scc of
-                Graph.AcyclicSCC _ ->
-                    acc
+    -- The result is a set that grew with its members, as it always was: its size follows from its largest member.
+    growingFrom found (Array.length nodes - 1) BitSet.empty
 
-                Graph.CyclicSCC idx0 idxs ->
-                    List.foldl
-                        (\idx innerAcc ->
-                            case Array.get idx indexToSpecId of
-                                Just sid ->
-                                    BitSet.insertGrowing sid innerAcc
 
-                                Nothing ->
-                                    innerAcc
-                        )
-                        acc
-                        (idx0 :: idxs)
-        )
-        BitSet.empty
-        sccsInt
+{-| Adds the members of `found` from `specId` down to a set that grows with them.
+-}
+growingFrom : BitSet -> SpecId -> BitSet -> BitSet
+growingFrom found specId acc =
+    if specId < 0 then
+        acc
+
+    else if BitSet.member specId found then
+        growingFrom found (specId - 1) (BitSet.insertGrowing specId acc)
+
+    else
+        growingFrom found (specId - 1) acc

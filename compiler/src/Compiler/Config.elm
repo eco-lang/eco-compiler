@@ -258,13 +258,40 @@ are therefore off while `inject` is set.
     (`Compiler.GenerateMlir.Slices.asksOf`): each unit is generated from tables
     with nothing else in them, and a read of anything else stops the compiler. Its
     counts are on the line `READS`. A unit that comes from the fragment cache is
-    not generated, so the last two need that cache off.
+    not generated, so the last two need that cache off. The values 1024 and 2048
+    are no check of their own and one number together, from 0 to 3: with 1, 2
+    or 3 a build that files the specializations of the state file when they
+    are asked for files a third of them at once all the same, the first, the
+    second or the last of every three in the order of the file
+    (`Compiler.Monomorphize.Solver.SpecState.forcedOf`). Such a build writes
+    what a build with 0 writes, and unlike every other value of `test` it
+    reads and writes the state file, the stored facts and the kept output.
+    4096 answers the check for polymorphic recursion a second time with every
+    specialization of the state file filed, and stops the compiler when the
+    answers differ (`Compiler.Monomorphize.Solver.SpecState.checksRecursion`).
+    Such a build uses the stored files in the same way. The values 8192 and 16384 are one number together, from 0 to 3: with 1, 2 or 3 the
+    graph of the monomorphizer leaves out the types of a third of the specializations that the loop did not need, and the steps after it have to
+    ask for them (`Compiler.Monomorphize.Solver.SpecState.hiddenThird`). Such a build writes what a build with 0 writes, too. When a run that makes
+    only some parts (`Compiler.Facts.PartialRun`) asks for such a type, its round ends, which it does not in other builds if the type can be filed in time.
   - `loopSample`, when above 0, is about how many specs the checks 2, 4 and 16
     take. At 0, checks 2 and 16 take all of them and check 4 about 200.
   - `loopDump`, when not empty, is the file the rows of those checks go to. With
     check 8, a second file of that name with `.copies` added gets the bodies the
     inliner copied. With check 128, those with `.items`, `.seen` and `.results`
     added get its rows.
+  - `stubCheck` compares every fact in the stub of each of the project's modules
+    (`Compiler.IR.Typed.Stub`) with what the module's bodies give, and stops the
+    compiler at the first module where they differ. It compares with the bodies as
+    the file has them, before the passes that run ahead of the monomorphizer. For a
+    module compiled in the same build it also compares with the artifact that the
+    file was made from. The number of modules is on the line `STUBS`, which goes to stderr.
+    Such a build decodes every body, and compares with them what the definitions file of the build before says of each module.
+  - `closureRoom` is how many numbers a round of the partial run leaves free for
+    the closures of rows that are read while its steps run
+    (`Compiler.Facts.PartialRun.firstLambda`). No build reads as many as the
+    default. A round that would read more ends, and the next one has the rows from
+    its start, so every value from 0 on gives the same output. Like the values 1024 and
+    2048 of `loopCheck` it leaves the state file, the stored facts and the kept output on.
 
 -}
 type alias TestConfig =
@@ -279,6 +306,8 @@ type alias TestConfig =
     , loopCheck : Int
     , loopSample : Int
     , loopDump : String
+    , stubCheck : Bool
+    , closureRoom : Int
     }
 
 
@@ -376,6 +405,12 @@ does everything, as one without facts does (`Compiler.Facts.Predict.TooMany`). I
 0 or less means no limit. It has no token: it says how the output is made and never what it is, and the facts that are
 kept are the same either way.
 
+`bodiesOnDemand` says whether a build that has the definitions file of the last one leaves the function bodies of a module
+in its typed file until a step asks for them (`Compiler.Pipeline.Bodies`). With `Nothing`, as in `default`, it does so when the
+build makes only parts of the program (`facts` is `FactsPartial` or `FactsSkip`, and nothing of `Compiler.Facts.Mode` speaks against it).
+`Just True` is for every build in which it is possible (`Bodies.possibleFor`), and `Just False` for none.
+It has no token, since the output is the same either way.
+
 `monoKeys` computes stable keys for the definitions the monomorphizer reads, for
 specializations and for lambda-set members
 (`Compiler.Monomorphize.Solver.MonoKeys`), without changing what is emitted. It
@@ -411,6 +446,7 @@ type alias NamesConfig =
     , specState : UnitCache
     , facts : FactsUse
     , factsMost : Int
+    , bodiesOnDemand : Maybe Bool
     , cacheLimits : CacheLimits
     }
 
@@ -1131,8 +1167,8 @@ default =
     , constThunksReport = False
     , repr = defaultRepr
     , native = defaultNative
-    , names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = CacheOn, specState = CacheOn, facts = FactsOff, factsMost = 50, cacheLimits = defaultCacheLimits }
-    , test = { shuffle = 0, shuffleSolver = False, staleCheck = False, pruneDead = False, inject = 0, freshVars = False, permutePicks = 0, itemTimes = False, loopCheck = 0, loopSample = 0, loopDump = "" }
+    , names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = CacheOn, specState = CacheOn, facts = FactsOff, factsMost = 50, bodiesOnDemand = Nothing, cacheLimits = defaultCacheLimits }
+    , test = { shuffle = 0, shuffleSolver = False, staleCheck = False, pruneDead = False, inject = 0, freshVars = False, permutePicks = 0, itemTimes = False, loopCheck = 0, loopSample = 0, loopDump = "", stubCheck = False, closureRoom = 1048576 }
     , incremental = False
     , endEarly = True
     }
@@ -1422,6 +1458,8 @@ testDecoder base =
         |> D.apply (D.optionalField "loopCheck" D.int base.loopCheck)
         |> D.apply (D.optionalField "loopSample" D.int base.loopSample)
         |> D.apply (D.optionalField "loopDump" D.string base.loopDump)
+        |> D.apply (D.optionalField "stubCheck" D.bool base.stubCheck)
+        |> D.apply (D.optionalField "closureRoom" D.int base.closureRoom)
 
 
 {-| Produces a decoder for the `names` object, each key falling back to `base`.
@@ -1445,6 +1483,7 @@ namesDecoder base =
         |> D.apply (D.map (Maybe.withDefault base.specState) (D.optionalField "specState" (D.map unitCacheFromString D.string) Nothing))
         |> D.apply (D.map (Maybe.withDefault base.facts) (D.optionalField "facts" (D.map factsUseFromString D.string) Nothing))
         |> D.apply (D.optionalField "factsMost" D.int base.factsMost)
+        |> D.apply (D.optionalField "bodiesOnDemand" (D.map Just D.bool) base.bodiesOnDemand)
         |> D.apply
             (D.pure CacheLimits
                 |> D.apply (D.optionalField "cacheMaxKB" D.int base.cacheLimits.maxKB)
@@ -1902,7 +1941,7 @@ build's mode gets the same key as no file at all. No token comes from any
 `report` setting, `cafMemo.census`, `constThunksReport`, `hashedCensus`,
 `mono.diffDump`, `mono.validate`, `mono.limits`, `repr.validate`, `gc`, any
 `borrow` setting, any `native` setting, `monoKeysParts`, the dump files and the
-two caches, the `facts` and the `factsMost` of `names`, `incremental`, `endEarly`, or any `test` setting but the two
+two caches, the `facts`, the `factsMost` and the `bodiesOnDemand` of `names`, `incremental`, `endEarly`, or any `test` setting but the two
 shuffles.
 
 Many switches have a token only when on, some only when off, and many limits

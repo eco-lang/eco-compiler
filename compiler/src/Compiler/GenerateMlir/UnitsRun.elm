@@ -14,6 +14,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
 import Compiler.GenerateMlir.Units as Units exposing (Plan, UnitId)
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.MonoOpt.CafHoistRun as CafHoistRun
 import Dict exposing (Dict)
@@ -52,8 +53,8 @@ the code of its module.
 -}
 isHoist : Mono.SpecializationRegistry -> Int -> Bool
 isHoist registry specId =
-    case Array.get specId registry.reverseMapping of
-        Just (Just ( Mono.Global _ name, _ )) ->
+    case Registry.globalAt specId registry of
+        Just (Mono.Global _ name) ->
             String.startsWith CafHoistRun.hoistPrefix name
 
         _ ->

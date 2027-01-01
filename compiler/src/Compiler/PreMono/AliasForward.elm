@@ -1,5 +1,6 @@
 module Compiler.PreMono.AliasForward exposing
     ( run, Metrics, emptyMetrics
+    , Tables, tablesOf, runWithTables
     , Target(..), aliasMap
     )
 
@@ -48,6 +49,7 @@ target); the alias is left in `deps` even if nothing refers to it any more.
 Most of the file is the expression walk and the `Metrics` counters it keeps.
 
 @docs run, Metrics, emptyMetrics
+@docs Tables, tablesOf, runWithTables
 @docs Target, aliasMap
 
 -}
@@ -342,10 +344,32 @@ run :
     -> TOpt.GlobalGraph TypeIds.MVarId
     -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
 run cfg state graph =
-    let
-        ( aliases, chainsMax, cycles ) =
-            aliasMap graph
+    runWithTables (tablesOf graph) cfg state graph
 
+
+{-| What the pass looks up of the whole program: what `aliasMap` gives.
+-}
+type Tables
+    = Tables ( Kv TOpt.Global Target, Int, Int )
+
+
+{-| Returns the tables of a program. A graph that has every alias of the program is enough.
+-}
+tablesOf : TOpt.GlobalGraph TypeIds.MVarId -> Tables
+tablesOf graph =
+    Tables (aliasMap graph)
+
+
+{-| Does what `run` does, for a graph that is the whole program or some nodes of it, with the tables of the program.
+-}
+runWithTables :
+    Tables
+    -> Config.InlineConfig
+    -> AssignMVarIds.GlobalMVarState
+    -> TOpt.GlobalGraph TypeIds.MVarId
+    -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
+runWithTables (Tables ( aliases, chainsMax, cycles )) cfg state graph =
+    let
         -- Counts only, so the hash order of the fold does not matter.
         ( globalTargets, kernelTargets ) =
             Kv.foldUnordered

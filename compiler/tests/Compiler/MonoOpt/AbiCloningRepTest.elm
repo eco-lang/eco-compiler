@@ -148,6 +148,7 @@ graph homes =
             , reverseMapping = Array.empty
             , countByGlobal = Kv.empty
             , lambdaPlaces = Dict.empty
+            , unfiled = Array.empty
             , unitModules = Dict.empty
             , symbols = Array.fromList [ "M_c_$_1", "M_a_$_2", "M_b_$_3" ]
             }

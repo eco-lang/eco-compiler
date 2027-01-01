@@ -12,8 +12,16 @@ What the tests establish, for each kind of row and with random rows:
     variable that stands for any value is read as the one variable that stands for them all, since which two of them are one variable depends
     on how the build came by its records.
   - "damaged": a row that lost its last byte is not read.
+  - "a type that names a later one": a type is made of types before it in the table. An item with a type that names a later one, which names it
+    back, is not read, and the read comes to an end.
   - "order": a list that is in the order of the build's numbers is written in another order, so that two builds with
     other numbers write the same.
+  - "members by their hashes", "a row that names a member that is not filed": such a member (`Load.NotFiled`) is told from one that the program does not
+    have, wherever a row names it: directly, inside another type, or beside others.
+  - "what one entry makes redundant": of all pairs of what an entry says of a member (`Rows.Said`), an entry makes another redundant only in the
+    three cases that the tables of the whole program allow: a closure with the same number of parameters, a closure of a member that is known to
+    have no home, and a holder of a lambda that has no home because of the first, when the key of the member says all as often as before. An
+    entry that the tables read whole is never redundant and makes none so.
 
 That the rows hold all that the steps read is tested on whole programs, by `names.facts` with the value `verify`.
 
@@ -22,6 +30,7 @@ That the rows hold all that the steps read is tested on whole programs, by `name
 import Array
 import Bytes exposing (Bytes)
 import Bytes.Decode as BD
+import Bytes.Encode as BE
 import Compiler.Core.Annotation as A
 import Compiler.Core.Id as Id
 import Compiler.Core.TypeIds as TypeIds
@@ -63,8 +72,8 @@ suite =
                 case written Rows.closuresE row of
                     ( item, tables ) ->
                         Load.readBuilt numbers tables Rows.closuresD item
-                            |> Maybe.map (\again -> ( .blob (Tuple.first (written Rows.closuresE again)) |> bytesOf, List.length again.instances.homed ))
-                            |> Expect.equal (Just ( bytesOf item.blob, List.length row.instances.homed ))
+                            |> Result.map (\again -> ( .blob (Tuple.first (written Rows.closuresE again)) |> bytesOf, List.length again.instances.homed ))
+                            |> Expect.equal (Ok ( bytesOf item.blob, List.length row.instances.homed ))
         , test "types with variables" <|
             \_ ->
                 let
@@ -87,21 +96,101 @@ suite =
                 case written Codec.typeE (pair (pair (boxed 70) (numeric 80)) (pair (Mono.mList (boxed 71)) (pair (numeric 80) (numeric 90)))) of
                     ( item, tables ) ->
                         Load.readBuilt numbers tables Codec.typeD item
-                            |> Expect.equal (Just (pair (pair any (numeric numbers.nextVar)) (pair (Mono.mList any) (pair (numeric numbers.nextVar) (numeric (numbers.nextVar + 1))))))
+                            |> Expect.equal (Ok (pair (pair any (numeric numbers.nextVar)) (pair (Mono.mList any) (pair (numeric numbers.nextVar) (numeric (numbers.nextVar + 1))))))
         , fuzz sourceRow "damaged" <|
             \row ->
                 case written Rows.sourceE row of
                     ( item, tables ) ->
                         Load.readBuilt numbers tables Rows.sourceD { item | blob = shorter item.blob }
-                            |> Expect.equal Nothing
+                            |> Expect.equal (Err "damaged row")
+        , test "a type that names a later one" <|
+            \_ ->
+                let
+                    -- Type 1 is a pair of a type variable and type 2, and type 2 is a list of type 1.
+                    rows : Array.Array Codec.Row
+                    rows =
+                        Array.fromList [ Codec.Row 6 [ 0, 0, 0 ] [] [], Codec.Row 8 [] [] [ 0, 2 ], Codec.Row 7 [] [] [ 1 ] ]
+                in
+                Load.readSome numbers
+                    { rowAt = \i -> Array.get i rows, stringAt = \_ -> Nothing, specAt = \_ -> Nothing }
+                    [ 0, 1, 2 ]
+                    Codec.typeD
+                    [ ( (), { rows = [ 1 ], strings = [], specs = [], lambdas = [], vars = 1, blob = BE.encode (BE.unsignedInt8 0) } ) ]
+                    |> Expect.equal (Err "damaged row")
         , test "order" <|
             \_ ->
                 -- Specialization 0 has the symbol `d` and 3 has `a`.
                 case written Rows.graphE { lambdas = [], calls = Just [ 0, 1, 2, 3 ] } of
                     ( item, tables ) ->
                         Load.readBuilt numbers tables Rows.graphD item
-                            |> Maybe.andThen .calls
-                            |> Expect.equal (Just [ 3, 2, 1, 0 ])
+                            |> Result.map .calls
+                            |> Expect.equal (Ok (Just [ 3, 2, 1, 0 ]))
+        , test "members by their hashes" <|
+            \_ ->
+                Expect.equal
+                    [ Ok [ 3, 1 ], Ok [ 3 ], Err Load.notFiled, Err Load.notFiled ]
+                    [ Load.membersAt numbers [ 77, 4111222333444 ]
+                    , Load.membersAt without [ 77, 4111222333444 ]
+                    , Load.membersAt unfiled [ 77, 4111222333444 ]
+                    , Load.membersAt unfiled [ 4111222333444, 5 ]
+                    ]
+        , test "a row that names a member that is not filed" <|
+            \_ ->
+                let
+                    calling : List Int -> Mono.MonoType
+                    calling members =
+                        Mono.mFunction (Mono.LSet members) [ Mono.MInt ] Mono.MInt
+
+                    -- What reading a type gives when all members are filed, when member 1 is gone and when it is not filed.
+                    three : Mono.MonoType -> List (Result String Mono.MonoType)
+                    three tipe =
+                        case written Codec.typeE tipe of
+                            ( item, tables ) ->
+                                List.map (\some -> Load.readBuilt some tables Codec.typeD item) [ numbers, without, unfiled ]
+
+                    inside : List Mono.MonoType
+                    inside =
+                        [ calling [ 1 ], calling [ 1, 3 ], Mono.mList (calling [ 1 ]), Mono.mFunction (Mono.LSet [ 3 ]) [ calling [ 1 ] ] Mono.MInt ]
+
+                    beside : Mono.MonoType
+                    beside =
+                        Mono.mList (calling [ 2, 3 ])
+                in
+                Expect.equal
+                    (List.map (\tipe -> [ Ok tipe, Err "damaged row", Err Load.notFiled ]) inside ++ [ [ Ok beside, Ok beside, Ok beside ] ])
+                    (List.map three (inside ++ [ beside ]))
+        , test "what one entry makes redundant" <|
+            \_ ->
+                let
+                    verdicts : List LambdaHome.Verdict
+                    verdicts =
+                        [ LambdaHome.Proven, LambdaHome.Standard, LambdaHome.Without ]
+
+                    all : List Rows.Said
+                    all =
+                        [ Rows.Carried 0, Rows.Carried 1, Rows.Carried 2, Rows.CopiedHomeless, Rows.Whole ]
+                            ++ List.concatMap (\verdict -> [ Rows.Held True verdict, Rows.Held False verdict ]) verdicts
+
+                    expected : Rows.Said -> Rows.Said -> Bool
+                    expected has other =
+                        case ( has, other ) of
+                            ( Rows.Carried a, Rows.Carried b ) ->
+                                a == b
+
+                            ( Rows.CopiedHomeless, Rows.CopiedHomeless ) ->
+                                True
+
+                            ( Rows.Held True LambdaHome.Without, Rows.Held complete _ ) ->
+                                complete
+
+                            ( Rows.Held False LambdaHome.Without, Rows.Held _ _ ) ->
+                                True
+
+                            _ ->
+                                False
+                in
+                List.concatMap (\has -> List.filter (\other -> Rows.absorbs has other /= expected has other) all |> List.map (Tuple.pair has)) all
+                    |> Expect.equal []
         ]
 
 
@@ -111,7 +200,7 @@ readsBack : (Codec.Ctx -> a -> Codec.Acc -> Codec.Acc) -> (Codec.Env -> BD.Decod
 readsBack write read row =
     case written write row of
         ( item, tables ) ->
-            Expect.equal (Just row) (Load.readBuilt numbers tables read item)
+            Expect.equal (Ok row) (Load.readBuilt numbers tables read item)
 
 
 written : (Codec.Ctx -> a -> Codec.Acc -> Codec.Acc) -> a -> ( Codec.Item, Codec.Tables )
@@ -153,6 +242,7 @@ context =
         , countByGlobal = Kv.empty
         , symbols = Array.fromList [ "d", "c", "b", "a" ]
         , lambdaPlaces = Dict.empty
+        , unfiled = Array.empty
         , unitModules = Dict.empty
         }
 
@@ -160,13 +250,28 @@ context =
 numbers : Load.Numbers
 numbers =
     { count = 4
-    , specs = Dict.empty
+    , specOf = \_ -> Nothing
     , members = Dict.fromList [ ( 4111222333444, 1 ), ( 3111222333444, 2 ), ( 77, 3 ) ]
+    , unfiled = Set.empty
     , closures = Dict.empty
     , holders = Dict.empty
     , nextClosure = 1000
     , nextVar = 1048576
     }
+
+
+{-| The numbers of a program that does not have member 1 any more.
+-}
+without : Load.Numbers
+without =
+    { numbers | members = Dict.remove 4111222333444 numbers.members }
+
+
+{-| The numbers of a build that has not filed member 1 and knows that the state file has it.
+-}
+unfiled : Load.Numbers
+unfiled =
+    { without | unfiled = Set.singleton 4111222333444 }
 
 
 home : ModuleName.Canonical

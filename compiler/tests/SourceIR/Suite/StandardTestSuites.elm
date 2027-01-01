@@ -33,6 +33,7 @@ import Expect exposing (Expectation)
 import SourceIR.AccessorFuzzCases as AccessorFuzzCases
 import SourceIR.AccessorPlaceholderCases as AccessorPlaceholderCases
 import SourceIR.AccessorScopingCases as AccessorScopingCases
+import SourceIR.AliasedResultCases as AliasedResultCases
 import SourceIR.AnnotatedCases as AnnotatedCases
 import SourceIR.ArrayCases as ArrayCases
 import SourceIR.AsPatternCases as AsPatternCases
@@ -210,6 +211,7 @@ expectSuite expectFn condStr =
         , TailRecLetRecClosureCases.expectSuite expectFn condStr
         , TupleCases.expectSuite expectFn condStr
         , TypeAliasCtorCases.expectSuite expectFn condStr
+        , AliasedResultCases.expectSuite expectFn condStr
         , KernelIntrinsicCases.expectSuite expectFn condStr
         , KernelPapAbiCases.expectSuite expectFn condStr
         , KernelOperatorCases.expectSuite expectFn condStr

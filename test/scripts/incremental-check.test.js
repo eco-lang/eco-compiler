@@ -69,6 +69,8 @@ function build(dir, { entry = "Main", args = [], dev = false, home = null, guida
   r.mlir = r.status === 0 ? fs.readFileSync(out) : null;
   // Every module compiled against the parts of its imports that it asks for (CANON_007).
   if (r.status === 0) assert.match(r.out, /^ASKED fallback=0$/m);
+  // It used the state file that the last build left, if there is one, to the end.
+  assert.doesNotMatch(r.out, /^FELL-BACK |^FACTS .*damaged-state-file/m);
   return r;
 }
 // The same build with no eco-stuff folder. The project keeps the folder it had.

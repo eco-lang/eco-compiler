@@ -1,7 +1,7 @@
 module Compiler.Monomorphize.Solver.ReadSet exposing
     ( guardFor
     , interfaceHash, signatureHash
-    , Reader, Table, reader, readerAt, programOf, staticHash, loggedHash
+    , Reader, Table, reader, readerAt, withBodiesOf, globalsByName, targetsIn, targetsKey, targetAnnotations, programOf, staticHash, loggedHash
     , addHashed, known, signatureFact
     , rows
     )
@@ -57,7 +57,7 @@ the compiler when the read set does not cover it.
 # Facts
 
 @docs interfaceHash, signatureHash
-@docs Reader, Table, reader, readerAt, programOf, staticHash, loggedHash
+@docs Reader, Table, reader, readerAt, withBodiesOf, globalsByName, targetsIn, targetsKey, targetAnnotations, programOf, staticHash, loggedHash
 
 
 # Facts computed before
@@ -81,6 +81,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Typed.BodyHash as BodyHash
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.IR.Typed.Stub as Stub
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (S)
 import Compiler.Monomorphize.Solver.LssInfer as LssInfer
@@ -222,7 +223,7 @@ guardFor firstFresh s =
 
 
 {-| Returns the hash of what a translation may read of a global's node without
-reading its body (`Engine.ifaceNodeOf`): the kind of the node, or that there is
+reading its body (`Engine.ifaceOf`): the kind of the node, or that there is
 none; its declared arity (`LssInfer.declaredArityOf`); and the kernel it is an
 alias of, if it is one. For a link the kinds of the nodes it leads to are hashed
 too, up to eight links on. `Define` and `TrackedDefine` count as one kind.
@@ -265,18 +266,25 @@ interfaceHash s g =
 
         kinds : Int -> TOpt.Global -> SH.Wide -> SH.Wide
         kinds fuel at h =
-            case Engine.nodeOf at s.env of
+            case Engine.slotOf at s.env of
                 Nothing ->
                     SH.wordW 0 h
 
-                Just (TOpt.Link target) ->
+                -- The numbers of `kind`: a definition on its own, or a group.
+                Just (Engine.NotDecoded (Stub.Group _)) ->
+                    SH.wordW 6 h
+
+                Just (Engine.NotDecoded _) ->
+                    SH.wordW 1 h
+
+                Just (Engine.There (TOpt.Link target)) ->
                     if fuel <= 0 then
                         SH.wordW 5 h
 
                     else
                         kinds (fuel - 1) target (SH.wordW 5 h)
 
-                Just node ->
+                Just (Engine.There node) ->
                     SH.wordW (kind node) h
 
         alias : String
@@ -302,7 +310,7 @@ it, so that would depend on what the run has done.
 -}
 signatureHash : S -> TOpt.Global -> Engine.MonoKeys -> ( ( Int, Int ), Engine.MonoKeys )
 signatureHash s g mk0 =
-    case Engine.nodeOf g s.env |> Maybe.andThen (\_ -> Engine.globalIdOf g s) |> Maybe.andThen (\id -> Engine.lssSignatureOf id s) of
+    case Engine.slotOf g s.env |> Maybe.andThen (\_ -> Engine.globalIdOf g s) |> Maybe.andThen (\id -> Engine.lssSignatureOf id s) of
         Just sig ->
             if sig.trivial then
                 ( ( 1, Array.length sig.arrows ), mk0 )
@@ -495,6 +503,8 @@ reader before s =
             , defs = Dict.empty
             , aliases = BodyHash.noAliases
             , keys = s.monoKeys
+            , targets = Dict.empty
+            , targetBodies = 0
             }
     )
 
@@ -507,6 +517,26 @@ readerAt s r =
     { r | s = s }
 
 
+{-| The reader with the bodies that are decoded in a later state of its run. It reads everything else as before.
+-}
+withBodiesOf : S -> Reader -> Reader
+withBodiesOf s r =
+    if s.env.bodies.count == r.s.env.bodies.count then
+        r
+
+    else
+        let
+            old : S
+            old =
+                r.s
+
+            env : Engine.Env
+            env =
+                old.env
+        in
+        { r | s = { old | env = { env | nodesById = s.env.nodesById, bodies = s.env.bodies, superStatic = Dict.union s.env.superStatic env.superStatic } } }
+
+
 {-| What has been computed so far from one `Reader`, to be passed from each call
 to the next.
 
@@ -514,12 +544,18 @@ to the next.
 definition, the names of its static facts and their joint hash. `aliases` and
 `keys` are the memos that hashing definitions and lambda-set members fills.
 
+`targets` holds, by `targetsKey`, the hashes of the annotations that the `target` facts of a spec need. They are in
+the numbering of ids that the body of the spec's definition starts, so computing them reads that body;
+`targetBodies` counts how often that was done.
+
 -}
 type alias Table =
     { facts : Dict String ( Int, Int )
     , defs : Dict String ( List String, ( Int, Int ) )
     , aliases : BodyHash.Aliases
     , keys : Engine.MonoKeys
+    , targets : Dict String (List ( Int, Int ))
+    , targetBodies : Int
     }
 
 
@@ -657,9 +693,9 @@ addLogged r g reads t0 =
                 ( [], t0 )
 
             else
-                case BodyHash.hashDefinition (programOf r.s) targets g t0.aliases of
-                    ( def, aliases ) ->
-                        ( def.extras, List.foldl (addGlobal r) { t0 | aliases = aliases } targets )
+                case targetAnnotations r g targets t0 of
+                    ( annotations, tA ) ->
+                        ( List.map2 (\h anno -> ( BodyHash.globalName h, anno )) targets annotations, List.foldl (addGlobal r) tA targets )
 
         targetValue : Dict String ( Int, Int ) -> String -> ( Int, Int ) -> ( Int, Int )
         targetValue facts h anno =
@@ -689,6 +725,40 @@ addLogged r g reads t0 =
         ( [], tX )
         reads
         |> Tuple.mapFirst List.reverse
+
+
+{-| Returns the hash of the annotation of each of `targets` in the numbering of ids that the definition of `g` starts.
+
+If the table does not have them, the module of `g` has to be decoded in the state of the reader (`withBodiesOf`): the compiler
+stops if it is not, and does not decode it here, since nobody would see that.
+-}
+targetAnnotations : Reader -> TOpt.Global -> List TOpt.Global -> Table -> ( List ( Int, Int ), Table )
+targetAnnotations r g targets t =
+    let
+        key : String
+        key =
+            targetsKey g targets
+    in
+    case Dict.get key t.targets of
+        Just annotations ->
+            ( annotations, t )
+
+        Nothing ->
+            case BodyHash.hashDefinition (programOf r.s) targets g t.aliases of
+                ( def, aliases ) ->
+                    let
+                        annotations : List ( Int, Int )
+                        annotations =
+                            List.map Tuple.second def.extras
+                    in
+                    ( annotations, { t | aliases = aliases, targets = Dict.insert key annotations t.targets, targetBodies = t.targetBodies + 1 } )
+
+
+{-| Returns the name of an entry of `Table.targets`: the definition, and the globals of its `target` facts in the order of the facts.
+-}
+targetsKey : TOpt.Global -> List TOpt.Global -> String
+targetsKey g targets =
+    String.join " " (List.map BodyHash.globalName (g :: targets))
 
 
 {-| Returns the joint hash of the static facts of `global`'s definition, their

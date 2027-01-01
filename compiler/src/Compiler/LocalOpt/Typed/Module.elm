@@ -87,31 +87,6 @@ import Dict exposing (Dict)
 
 
 
--- ====== TYPE HELPERS ======
-
-
-{-| Returns what is left of `tipe` after removing `n` argument types from the
-front of it.
-
-It stops early at anything that is not a `Can.TLambda`, including an alias
-standing for a function type, and returns that.
-
--}
-peelFunctionType : Int -> Can.Type Name -> Can.Type Name
-peelFunctionType n tipe =
-    if n <= 0 then
-        tipe
-
-    else
-        case tipe of
-            Can.TLambda _ _ result ->
-                peelFunctionType (n - 1) result
-
-            _ ->
-                tipe
-
-
-
 -- ====== OPTIMIZE ======
 
 
@@ -624,7 +599,7 @@ addDefNode home annotations exprTypes exprVars kernelEnv annotationVars region n
                                 (\( argNamesWithTypes, destructors ) ->
                                     let
                                         bodyType =
-                                            peelFunctionType (List.length args) defType
+                                            Expr.peelFunctionType (List.length args) defType
 
                                         -- Each argument's bound name and type, generated or not.
                                         argBindings =

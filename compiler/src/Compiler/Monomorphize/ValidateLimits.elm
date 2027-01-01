@@ -1,4 +1,4 @@
-module Compiler.Monomorphize.ValidateLimits exposing (check)
+module Compiler.Monomorphize.ValidateLimits exposing (check, isOverLimit)
 
 {-| Reports the closures that monomorphization has made too wide for the
 runtime to hold, so that the build fails with a located error rather than a
@@ -13,7 +13,7 @@ specializations, so a closure can pass the limit only after monomorphization.
 graph and describes each closure over the limit by its specialization's name
 and a source position. The generator's own check of the same limit crashes.
 
-@docs check
+@docs check, isOverLimit
 
 -}
 
@@ -100,18 +100,27 @@ checkExpr : String -> Mono.MonoExpr -> List String -> List String
 checkExpr where_ expr acc =
     case expr of
         Mono.MonoClosure info body _ ->
-            let
-                slots =
-                    List.length info.params + List.length info.captures
-            in
-            if slots > HeapLimits.maxStageArity then
-                message where_ (closureRegion body) slots :: acc
+            if isOverLimit expr then
+                message where_ (closureRegion body) (List.length info.params + List.length info.captures) :: acc
 
             else
                 acc
 
         _ ->
             acc
+
+
+{-| Tells whether `expr` is a closure over the stage arity limit, for which `check` has a message. The
+expressions inside `expr` are not looked at.
+-}
+isOverLimit : Mono.MonoExpr -> Bool
+isOverLimit expr =
+    case expr of
+        Mono.MonoClosure info _ _ ->
+            List.length info.params + List.length info.captures > HeapLimits.maxStageArity
+
+        _ ->
+            False
 
 
 {-| Returns a source region for a closure body: the body's own region if it has

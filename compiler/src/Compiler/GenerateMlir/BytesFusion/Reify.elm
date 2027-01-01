@@ -1,5 +1,5 @@
 module Compiler.GenerateMlir.BytesFusion.Reify exposing
-    ( EncoderNode, DecoderNode, BodyLookup, Keys
+    ( EncoderNode, DecoderNode, BodyLookup, Globals
     , reifyEncoderWith, reifyDecoder
     , nodesToOps, decoderNodeToOps, bindLoopLists, nodeExprs
     , CountSource, Length, LengthDecoder
@@ -13,7 +13,7 @@ operations of `Compiler.GenerateMlir.BytesFusion.LoopIR`.
 To _reify_ an expression here is to recognise, purely from its syntax, which
 `Bytes.Encode` or `Bytes.Decode` combinators it is built from. Nothing is
 evaluated. A combinator is identified by looking up which global its
-specialization is of (`Keys`) and finding an `elm/bytes` global (`Bytes.Encode.*`,
+specialization is of (`Globals`) and finding an `elm/bytes` global (`Bytes.Encode.*`,
 `Bytes.Decode.*`, the `Bytes` endianness constructors); a few `elm/core` list,
 comparison and arithmetic functions are recognised the same way, some of them
 also as kernels, and the primitive decoders also as the `Bytes` kernel reads
@@ -46,7 +46,7 @@ through those as well as through calls.
 
 # Types
 
-@docs EncoderNode, DecoderNode, BodyLookup, Keys
+@docs EncoderNode, DecoderNode, BodyLookup, Globals
 
 
 # Reification
@@ -91,10 +91,10 @@ type alias BodyLookup =
     Reads.SpecTable ( List ( Name, Mono.MonoType ), Mono.MonoExpr )
 
 
-{-| The global and the type of each specialization.
+{-| The global of each specialization.
 -}
-type alias Keys =
-    Reads.SpecTable ( Mono.Global, Mono.MonoType )
+type alias Globals =
+    Reads.SpecTable Mono.Global
 
 
 {-| One write in a recognised encoder. An encoder reifies to a flat list of
@@ -257,9 +257,9 @@ calling it directly.
 `BodyLookup`), and `scope` the expressions bound to `let` names in scope.
 
 -}
-reifyEncoderWith : BodyLookup -> Keys -> Scope -> Mono.MonoExpr -> Maybe (List EncoderNode)
-reifyEncoderWith bodyLookup keys scope expr =
-    case reifyEncoderHelp bodyLookup keys scope expr of
+reifyEncoderWith : BodyLookup -> Globals -> Scope -> Mono.MonoExpr -> Maybe (List EncoderNode)
+reifyEncoderWith bodyLookup globals scope expr =
+    case reifyEncoderHelp bodyLookup globals scope expr of
         [ EOpaque _ ] ->
             Nothing
 
@@ -271,9 +271,9 @@ reifyEncoderWith bodyLookup keys scope expr =
 an expression it does not recognise becomes `[ EOpaque expr ]`. This is what
 lets one unrecognised subtree leave the rest of the encoder fused.
 -}
-reifyEncoderHelp : BodyLookup -> Keys -> Scope -> Mono.MonoExpr -> List EncoderNode
-reifyEncoderHelp bodyLookup keys scope expr =
-    case reifyEncoderHelpStrict bodyLookup keys scope expr of
+reifyEncoderHelp : BodyLookup -> Globals -> Scope -> Mono.MonoExpr -> List EncoderNode
+reifyEncoderHelp bodyLookup globals scope expr =
+    case reifyEncoderHelpStrict bodyLookup globals scope expr of
         Just result ->
             result
 
@@ -293,16 +293,16 @@ of a list literal given to `sequence` are reified with `reifyEncoderHelp`, so th
 may still be opaque.
 
 -}
-reifyEncoderHelpStrict : BodyLookup -> Keys -> Scope -> Mono.MonoExpr -> Maybe (List EncoderNode)
-reifyEncoderHelpStrict bodyLookup keys scope expr =
+reifyEncoderHelpStrict : BodyLookup -> Globals -> Scope -> Mono.MonoExpr -> Maybe (List EncoderNode)
+reifyEncoderHelpStrict bodyLookup globals scope expr =
     case expr of
         Mono.MonoCall _ func args _ _ ->
             case func of
                 Mono.MonoVarGlobal _ specId _ ->
-                    case Reads.inSlice specId keys of
-                        Just ( Mono.Global (ModuleName.Canonical pkg moduleName) name, _ ) ->
+                    case Reads.inSlice specId globals of
+                        Just (Mono.Global (ModuleName.Canonical pkg moduleName) name) ->
                             if pkg == Pkg.bytes && moduleName == "Bytes.Encode" then
-                                reifyBytesEncodeCall bodyLookup keys scope name args
+                                reifyBytesEncodeCall bodyLookup globals scope name args
 
                             else
                                 Nothing
@@ -313,10 +313,10 @@ reifyEncoderHelpStrict bodyLookup keys scope expr =
                 Mono.MonoCall _ innerFunc innerArgs _ _ ->
                     case innerFunc of
                         Mono.MonoVarGlobal _ innerSpecId _ ->
-                            case Reads.inSlice innerSpecId keys of
-                                Just ( Mono.Global (ModuleName.Canonical pkg2 moduleName2) name2, _ ) ->
+                            case Reads.inSlice innerSpecId globals of
+                                Just (Mono.Global (ModuleName.Canonical pkg2 moduleName2) name2) ->
                                     if pkg2 == Pkg.bytes && moduleName2 == "Bytes.Encode" then
-                                        reifyBytesEncodeCall bodyLookup keys scope name2 (innerArgs ++ args)
+                                        reifyBytesEncodeCall bodyLookup globals scope name2 (innerArgs ++ args)
 
                                     else
                                         Nothing
@@ -332,10 +332,10 @@ reifyEncoderHelpStrict bodyLookup keys scope expr =
                         Just (Mono.MonoCall _ innerFunc innerArgs _ _) ->
                             case innerFunc of
                                 Mono.MonoVarGlobal _ innerSpecId _ ->
-                                    case Reads.inSlice innerSpecId keys of
-                                        Just ( Mono.Global (ModuleName.Canonical pkg2 moduleName2) name2, _ ) ->
+                                    case Reads.inSlice innerSpecId globals of
+                                        Just (Mono.Global (ModuleName.Canonical pkg2 moduleName2) name2) ->
                                             if pkg2 == Pkg.bytes && moduleName2 == "Bytes.Encode" then
-                                                reifyBytesEncodeCall bodyLookup keys scope name2 (innerArgs ++ args)
+                                                reifyBytesEncodeCall bodyLookup globals scope name2 (innerArgs ++ args)
 
                                             else
                                                 Nothing
@@ -355,7 +355,7 @@ reifyEncoderHelpStrict bodyLookup keys scope expr =
         Mono.MonoLet def body _ ->
             case def of
                 Mono.MonoDef name defExpr ->
-                    reifyEncoderHelp bodyLookup keys (Scope.bindLet name defExpr scope) body
+                    reifyEncoderHelp bodyLookup globals (Scope.bindLet name defExpr scope) body
                         |> traverseMaybe (letInNode name defExpr)
 
                 _ ->
@@ -364,13 +364,13 @@ reifyEncoderHelpStrict bodyLookup keys scope expr =
         Mono.MonoVarLocal name _ ->
             case Scope.letBound name scope of
                 Just cachedExpr ->
-                    Just (reifyEncoderHelp bodyLookup keys scope cachedExpr)
+                    Just (reifyEncoderHelp bodyLookup globals scope cachedExpr)
 
                 Nothing ->
                     Nothing
 
         Mono.MonoDestruct destructor body _ ->
-            reifyEncoderHelp bodyLookup keys (Scope.bindDestructor destructor scope) body
+            reifyEncoderHelp bodyLookup globals (Scope.bindDestructor destructor scope) body
                 |> traverseMaybe (destructInNode destructor)
 
         _ ->
@@ -628,11 +628,11 @@ width, which is ignored. The list of a `sequence` or `Seq` is reified by
 `reifyEncoderList`.
 
 -}
-reifyBytesEncodeCall : BodyLookup -> Keys -> Scope -> String -> List Mono.MonoExpr -> Maybe (List EncoderNode)
-reifyBytesEncodeCall bodyLookup keys scope name args =
+reifyBytesEncodeCall : BodyLookup -> Globals -> Scope -> String -> List Mono.MonoExpr -> Maybe (List EncoderNode)
+reifyBytesEncodeCall bodyLookup globals scope name args =
     case ( name, args ) of
         ( "sequence", [ listExpr ] ) ->
-            reifyEncoderList bodyLookup keys scope listExpr
+            reifyEncoderList bodyLookup globals scope listExpr
 
         ( "unsignedInt8", [ valueExpr ] ) ->
             Just [ EU8 valueExpr ]
@@ -647,51 +647,51 @@ reifyBytesEncodeCall bodyLookup keys scope name args =
             Just [ EU8 valueExpr ]
 
         ( "unsignedInt16", [ endiannessExpr, valueExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map (\e -> [ EU16 e valueExpr ])
 
         ( "signedInt16", [ endiannessExpr, valueExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map (\e -> [ EU16 e valueExpr ])
 
         ( "U16", [ endiannessExpr, valueExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map (\e -> [ EU16 e valueExpr ])
 
         ( "I16", [ endiannessExpr, valueExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map (\e -> [ EU16 e valueExpr ])
 
         ( "unsignedInt32", [ endiannessExpr, valueExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map (\e -> [ EU32 e valueExpr ])
 
         ( "signedInt32", [ endiannessExpr, valueExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map (\e -> [ EU32 e valueExpr ])
 
         ( "U32", [ endiannessExpr, valueExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map (\e -> [ EU32 e valueExpr ])
 
         ( "I32", [ endiannessExpr, valueExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map (\e -> [ EU32 e valueExpr ])
 
         ( "float32", [ endiannessExpr, valueExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map (\e -> [ EF32 e valueExpr ])
 
         ( "float64", [ endiannessExpr, valueExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map (\e -> [ EF64 e valueExpr ])
 
         ( "F32", [ endiannessExpr, valueExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map (\e -> [ EF32 e valueExpr ])
 
         ( "F64", [ endiannessExpr, valueExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map (\e -> [ EF64 e valueExpr ])
 
         ( "bytes", [ bytesExpr ] ) ->
@@ -707,7 +707,7 @@ reifyBytesEncodeCall bodyLookup keys scope name args =
             Just [ EUtf8 stringExpr ]
 
         ( "Seq", [ _, listExpr ] ) ->
-            reifyEncoderList bodyLookup keys scope listExpr
+            reifyEncoderList bodyLookup globals scope listExpr
 
         _ ->
             Nothing
@@ -724,28 +724,28 @@ in `scope`, is seen through, which is how a list bound by
 an inlined helper's `let` is still recognised.
 
 -}
-reifyEncoderList : BodyLookup -> Keys -> Scope -> Mono.MonoExpr -> Maybe (List EncoderNode)
-reifyEncoderList bodyLookup keys scope listExpr =
+reifyEncoderList : BodyLookup -> Globals -> Scope -> Mono.MonoExpr -> Maybe (List EncoderNode)
+reifyEncoderList bodyLookup globals scope listExpr =
     case listExpr of
         Mono.MonoList _ items _ ->
-            Just (List.concatMap (reifyEncoderHelp bodyLookup keys scope) items)
+            Just (List.concatMap (reifyEncoderHelp bodyLookup globals scope) items)
 
         Mono.MonoCall _ funcExpr args _ _ ->
-            case ( reifyListConsCall keys funcExpr args, args ) of
+            case ( reifyListConsCall globals funcExpr args, args ) of
                 ( Just ( headerExpr, tailExpr ), _ ) ->
-                    reifyLengthPrefixedLoop bodyLookup keys scope headerExpr tailExpr
+                    reifyLengthPrefixedLoop bodyLookup globals scope headerExpr tailExpr
 
                 _ ->
-                    reifyUncountedLoop bodyLookup keys scope listExpr
+                    reifyUncountedLoop bodyLookup globals scope listExpr
 
         Mono.MonoLet (Mono.MonoDef name boundExpr) body _ ->
-            reifyEncoderList bodyLookup keys (Scope.bindLet name boundExpr scope) body
+            reifyEncoderList bodyLookup globals (Scope.bindLet name boundExpr scope) body
                 |> Maybe.andThen (traverseMaybe (letInNode name boundExpr))
 
         Mono.MonoVarLocal name _ ->
             case Scope.letBound name scope of
                 Just cachedExpr ->
-                    reifyEncoderList bodyLookup keys scope cachedExpr
+                    reifyEncoderList bodyLookup globals scope cachedExpr
 
                 Nothing ->
                     Nothing
@@ -758,15 +758,15 @@ reifyEncoderList bodyLookup keys scope listExpr =
 written either as the `List` kernel `cons` or as the `elm/core` global
 `List.cons`, with both arguments.
 -}
-reifyListConsCall : Keys -> Mono.MonoExpr -> List Mono.MonoExpr -> Maybe ( Mono.MonoExpr, Mono.MonoExpr )
-reifyListConsCall keys funcExpr args =
+reifyListConsCall : Globals -> Mono.MonoExpr -> List Mono.MonoExpr -> Maybe ( Mono.MonoExpr, Mono.MonoExpr )
+reifyListConsCall globals funcExpr args =
     case ( funcExpr, args ) of
         ( Mono.MonoVarKernel _ _ "List" "cons" _, [ headerExpr, tailExpr ] ) ->
             Just ( headerExpr, tailExpr )
 
         ( Mono.MonoVarGlobal _ specId _, [ headerExpr, tailExpr ] ) ->
-            case Reads.inSlice specId keys of
-                Just ( Mono.Global (ModuleName.Canonical pkg "List") "cons", _ ) ->
+            case Reads.inSlice specId globals of
+                Just (Mono.Global (ModuleName.Canonical pkg "List") "cons") ->
                     if pkg == Pkg.core then
                         Just ( headerExpr, tailExpr )
 
@@ -783,12 +783,12 @@ reifyListConsCall keys funcExpr args =
 {-| Returns the function and the list when `expr` is a call of the `elm/core`
 global `List.map` with both arguments.
 -}
-reifyListMapCall : Keys -> Mono.MonoExpr -> Maybe ( Mono.MonoExpr, Mono.MonoExpr )
-reifyListMapCall keys expr =
+reifyListMapCall : Globals -> Mono.MonoExpr -> Maybe ( Mono.MonoExpr, Mono.MonoExpr )
+reifyListMapCall globals expr =
     case expr of
         Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) [ mapFn, iterExpr ] _ _ ->
-            case Reads.inSlice specId keys of
-                Just ( Mono.Global (ModuleName.Canonical pkg "List") "map", _ ) ->
+            case Reads.inSlice specId globals of
+                Just (Mono.Global (ModuleName.Canonical pkg "List") "map") ->
                     if pkg == Pkg.core then
                         Just ( mapFn, iterExpr )
 
@@ -805,12 +805,12 @@ reifyListMapCall keys expr =
 {-| Returns the list when `expr` is a call of the `elm/core` global
 `List.length`.
 -}
-reifyListLengthCall : Keys -> Mono.MonoExpr -> Maybe Mono.MonoExpr
-reifyListLengthCall keys expr =
+reifyListLengthCall : Globals -> Mono.MonoExpr -> Maybe Mono.MonoExpr
+reifyListLengthCall globals expr =
     case expr of
         Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) [ iterExpr ] _ _ ->
-            case Reads.inSlice specId keys of
-                Just ( Mono.Global (ModuleName.Canonical pkg "List") "length", _ ) ->
+            case Reads.inSlice specId globals of
+                Just (Mono.Global (ModuleName.Canonical pkg "List") "length") ->
                     if pkg == Pkg.core then
                         Just iterExpr
 
@@ -846,19 +846,19 @@ It is one when `tailExpr` is `List.map f xs`, `headerExpr` is
 (see `reifyMapBody`).
 
 -}
-reifyLengthPrefixedLoop : BodyLookup -> Keys -> Scope -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe (List EncoderNode)
-reifyLengthPrefixedLoop bodyLookup keys scope headerExpr tailExpr =
-    case reifyListMapCall keys tailExpr of
+reifyLengthPrefixedLoop : BodyLookup -> Globals -> Scope -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe (List EncoderNode)
+reifyLengthPrefixedLoop bodyLookup globals scope headerExpr tailExpr =
+    case reifyListMapCall globals tailExpr of
         Nothing ->
             Nothing
 
         Just ( mapFn, iterExpr ) ->
-            case matchLengthPrefixHeader keys headerExpr iterExpr of
+            case matchLengthPrefixHeader globals headerExpr iterExpr of
                 Nothing ->
                     Nothing
 
                 Just ( headerNode, countExpr ) ->
-                    case reifyMapBody bodyLookup keys scope mapFn iterExpr (Just countExpr) of
+                    case reifyMapBody bodyLookup globals scope mapFn iterExpr (Just countExpr) of
                         Nothing ->
                             Nothing
 
@@ -873,11 +873,11 @@ it is not one.
 `xs` must be a local variable, and `f` as `reifyMapBody` requires.
 
 -}
-reifyUncountedLoop : BodyLookup -> Keys -> Scope -> Mono.MonoExpr -> Maybe (List EncoderNode)
-reifyUncountedLoop bodyLookup keys scope listExpr =
-    case reifyListMapCall keys listExpr of
+reifyUncountedLoop : BodyLookup -> Globals -> Scope -> Mono.MonoExpr -> Maybe (List EncoderNode)
+reifyUncountedLoop bodyLookup globals scope listExpr =
+    case reifyListMapCall globals listExpr of
         Just ( mapFn, (Mono.MonoVarLocal _ _) as iterExpr ) ->
-            reifyMapBody bodyLookup keys scope mapFn iterExpr Nothing
+            reifyMapBody bodyLookup globals scope mapFn iterExpr Nothing
                 |> Maybe.map List.singleton
 
         _ ->
@@ -892,14 +892,14 @@ Only a direct, saturated call of the global is matched, not a curried call or
 one reached through a `let`.
 
 -}
-matchLengthPrefixHeader : Keys -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe ( EncoderNode, Mono.MonoExpr )
-matchLengthPrefixHeader keys headerExpr iterExpr =
+matchLengthPrefixHeader : Globals -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe ( EncoderNode, Mono.MonoExpr )
+matchLengthPrefixHeader globals headerExpr iterExpr =
     case headerExpr of
         Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) [ endianExpr, lengthCall ] _ _ ->
-            case Reads.inSlice specId keys of
-                Just ( Mono.Global (ModuleName.Canonical pkg "Bytes.Encode") name, _ ) ->
+            case Reads.inSlice specId globals of
+                Just (Mono.Global (ModuleName.Canonical pkg "Bytes.Encode") name) ->
                     if pkg == Pkg.bytes && (name == "unsignedInt32" || name == "U32") then
-                        case ( reifyEndianness keys endianExpr, reifyListLengthCall keys lengthCall ) of
+                        case ( reifyEndianness globals endianExpr, reifyListLengthCall globals lengthCall ) of
                             ( Just endian, Just lengthIterExpr ) ->
                                 if sameIterExpr lengthIterExpr iterExpr then
                                     Just ( EU32 endian lengthCall, lengthCall )
@@ -934,20 +934,20 @@ The body must reify to fixed-width numeric writes only (see
 width.
 
 -}
-reifyMapBody : BodyLookup -> Keys -> Scope -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe Mono.MonoExpr -> Maybe EncoderNode
-reifyMapBody bodyLookup keys scope mapFn iterExpr countExpr =
+reifyMapBody : BodyLookup -> Globals -> Scope -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe Mono.MonoExpr -> Maybe EncoderNode
+reifyMapBody bodyLookup globals scope mapFn iterExpr countExpr =
     case mapFn of
         Mono.MonoClosure _ _ _ ->
             viewUnaryClosure mapFn
                 |> Maybe.andThen
                     (\( paramName, paramType, body ) ->
-                        buildLoopNode bodyLookup keys scope paramName paramType body iterExpr countExpr
+                        buildLoopNode bodyLookup globals scope paramName paramType body iterExpr countExpr
                     )
 
         Mono.MonoVarGlobal _ specId _ ->
             case Reads.inSlice specId bodyLookup of
                 Just ( [ ( paramName, paramType ) ], body ) ->
-                    buildLoopNode bodyLookup keys Scope.empty paramName paramType body iterExpr countExpr
+                    buildLoopNode bodyLookup globals Scope.empty paramName paramType body iterExpr countExpr
 
                 _ ->
                     Nothing
@@ -994,9 +994,9 @@ bound expression at each use, also leaves a closure in the body as written, so a
 lambda compiled here and from its own binding is the same lambda.
 
 -}
-buildLoopNode : BodyLookup -> Keys -> Scope -> String -> Mono.MonoType -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe Mono.MonoExpr -> Maybe EncoderNode
-buildLoopNode bodyLookup keys scope paramName paramType body iterExpr countExpr =
-    reifyEncoderHelp bodyLookup keys (Scope.bindOther paramName scope) body
+buildLoopNode : BodyLookup -> Globals -> Scope -> String -> Mono.MonoType -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe Mono.MonoExpr -> Maybe EncoderNode
+buildLoopNode bodyLookup globals scope paramName paramType body iterExpr countExpr =
+    reifyEncoderHelp bodyLookup globals (Scope.bindOther paramName scope) body
         |> traverseMaybe asFixedWrite
         |> Maybe.map
             (\itemWrites ->
@@ -1098,12 +1098,12 @@ traverseMaybe f xs =
 `Bytes.LE` or `Bytes.BE`. Any other expression, a local variable included,
 gives `Nothing`.
 -}
-reifyEndianness : Keys -> Mono.MonoExpr -> Maybe Endianness
-reifyEndianness keys expr =
+reifyEndianness : Globals -> Mono.MonoExpr -> Maybe Endianness
+reifyEndianness globals expr =
     case expr of
         Mono.MonoVarGlobal _ specId _ ->
-            case Reads.inSlice specId keys of
-                Just ( Mono.Global (ModuleName.Canonical pkg moduleName) name, _ ) ->
+            case Reads.inSlice specId globals of
+                Just (Mono.Global (ModuleName.Canonical pkg moduleName) name) ->
                     if pkg == Pkg.bytes && moduleName == "Bytes" then
                         case name of
                             "LE" ->
@@ -1305,37 +1305,37 @@ around the closure of their body.
 bound inside `expr` that are compiled there as well. The expressions in the result read no other names bound inside `expr`.
 
 -}
-reifyDecoder : Keys -> Set Name -> Scope -> Mono.MonoExpr -> Maybe DecoderNode
-reifyDecoder keys compiled scope expr =
-    reifyDecoderIn keys (Scope.enterFusion compiled scope) expr
+reifyDecoder : Globals -> Set Name -> Scope -> Mono.MonoExpr -> Maybe DecoderNode
+reifyDecoder globals compiled scope expr =
+    reifyDecoderIn globals (Scope.enterFusion compiled scope) expr
 
 
 {-| Reifies a decoder expression at a place inside the one given to `reifyDecoder`, with the bindings around it in `scope`.
 -}
-reifyDecoderIn : Keys -> Scope -> Mono.MonoExpr -> Maybe DecoderNode
-reifyDecoderIn keys scope expr =
-    case reifyDecoderCall keys scope expr of
+reifyDecoderIn : Globals -> Scope -> Mono.MonoExpr -> Maybe DecoderNode
+reifyDecoderIn globals scope expr =
+    case reifyDecoderCall globals scope expr of
         Just node ->
             Just node
 
         Nothing ->
-            reifyInlinedCombinator keys scope expr
+            reifyInlinedCombinator globals scope expr
 
 
 {-| Reifies `expr` when it is a `Bytes.Decode` call or value, a `let`, or a
 local variable, as `reifyDecoder` describes. The inlined bodies of `succeed`,
 `map` and `andThen` are left to `reifyInlinedCombinator`.
 -}
-reifyDecoderCall : Keys -> Scope -> Mono.MonoExpr -> Maybe DecoderNode
-reifyDecoderCall keys scope expr =
+reifyDecoderCall : Globals -> Scope -> Mono.MonoExpr -> Maybe DecoderNode
+reifyDecoderCall globals scope expr =
     case expr of
         Mono.MonoCall _ func args _ _ ->
             case func of
                 Mono.MonoVarGlobal _ specId _ ->
-                    case Reads.inSlice specId keys of
-                        Just ( Mono.Global (ModuleName.Canonical pkg moduleName) name, _ ) ->
+                    case Reads.inSlice specId globals of
+                        Just (Mono.Global (ModuleName.Canonical pkg moduleName) name) ->
                             if pkg == Pkg.bytes && moduleName == "Bytes.Decode" then
-                                reifyBytesDecodeCall keys scope name args
+                                reifyBytesDecodeCall globals scope name args
 
                             else
                                 Nothing
@@ -1346,10 +1346,10 @@ reifyDecoderCall keys scope expr =
                 Mono.MonoCall _ innerFunc innerArgs _ _ ->
                     case innerFunc of
                         Mono.MonoVarGlobal _ innerSpecId _ ->
-                            case Reads.inSlice innerSpecId keys of
-                                Just ( Mono.Global (ModuleName.Canonical pkg2 moduleName2) name2, _ ) ->
+                            case Reads.inSlice innerSpecId globals of
+                                Just (Mono.Global (ModuleName.Canonical pkg2 moduleName2) name2) ->
                                     if pkg2 == Pkg.bytes && moduleName2 == "Bytes.Decode" then
-                                        reifyBytesDecodeCall keys scope name2 (innerArgs ++ args)
+                                        reifyBytesDecodeCall globals scope name2 (innerArgs ++ args)
 
                                     else
                                         Nothing
@@ -1365,10 +1365,10 @@ reifyDecoderCall keys scope expr =
                         Just (Mono.MonoCall _ innerFunc innerArgs _ _) ->
                             case innerFunc of
                                 Mono.MonoVarGlobal _ innerSpecId _ ->
-                                    case Reads.inSlice innerSpecId keys of
-                                        Just ( Mono.Global (ModuleName.Canonical pkg2 moduleName2) name2, _ ) ->
+                                    case Reads.inSlice innerSpecId globals of
+                                        Just (Mono.Global (ModuleName.Canonical pkg2 moduleName2) name2) ->
                                             if pkg2 == Pkg.bytes && moduleName2 == "Bytes.Decode" then
-                                                reifyBytesDecodeCall keys scope name2 (innerArgs ++ args)
+                                                reifyBytesDecodeCall globals scope name2 (innerArgs ++ args)
 
                                             else
                                                 Nothing
@@ -1386,10 +1386,10 @@ reifyDecoderCall keys scope expr =
                     Nothing
 
         Mono.MonoVarGlobal _ specId _ ->
-            case Reads.inSlice specId keys of
-                Just ( Mono.Global (ModuleName.Canonical pkg moduleName) name, _ ) ->
+            case Reads.inSlice specId globals of
+                Just (Mono.Global (ModuleName.Canonical pkg moduleName) name) ->
                     if pkg == Pkg.bytes && moduleName == "Bytes.Decode" then
-                        reifyBytesDecodeCall keys scope name []
+                        reifyBytesDecodeCall globals scope name []
 
                     else
                         Nothing
@@ -1400,7 +1400,7 @@ reifyDecoderCall keys scope expr =
         Mono.MonoLet def body _ ->
             case def of
                 Mono.MonoDef name defExpr ->
-                    reifyDecoderIn keys (Scope.bindLet name defExpr scope) body
+                    reifyDecoderIn globals (Scope.bindLet name defExpr scope) body
 
                 _ ->
                     Nothing
@@ -1408,7 +1408,7 @@ reifyDecoderCall keys scope expr =
         Mono.MonoVarLocal name _ ->
             case Scope.letBound name scope of
                 Just cachedExpr ->
-                    reifyDecoderIn keys scope cachedExpr
+                    reifyDecoderIn globals scope cachedExpr
 
                 Nothing ->
                     Nothing
@@ -1428,8 +1428,8 @@ expression, `succeed`, `fail`, `map` to `map5`, `andThen` (see `reifyAndThen`),
 `reifyDecoder`.
 
 -}
-reifyBytesDecodeCall : Keys -> Scope -> String -> List Mono.MonoExpr -> Maybe DecoderNode
-reifyBytesDecodeCall keys scope name args =
+reifyBytesDecodeCall : Globals -> Scope -> String -> List Mono.MonoExpr -> Maybe DecoderNode
+reifyBytesDecodeCall globals scope name args =
     case ( name, args ) of
         ( "unsignedInt8", [] ) ->
             Just DU8
@@ -1438,27 +1438,27 @@ reifyBytesDecodeCall keys scope name args =
             Just DS8
 
         ( "unsignedInt16", [ endiannessExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map DU16
 
         ( "signedInt16", [ endiannessExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map DS16
 
         ( "unsignedInt32", [ endiannessExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map DU32
 
         ( "signedInt32", [ endiannessExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map DS32
 
         ( "float32", [ endiannessExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map DF32
 
         ( "float64", [ endiannessExpr ] ) ->
-            reifyEndianness keys endiannessExpr
+            reifyEndianness globals endiannessExpr
                 |> Maybe.map DF64
 
         ( "bytes", [ lenExpr ] ) ->
@@ -1476,49 +1476,49 @@ reifyBytesDecodeCall keys scope name args =
         ( "map", [ fnExpr, decoderExpr ] ) ->
             Maybe.map2 DMap
                 (Scope.close scope fnExpr)
-                (reifyDecoderIn keys scope decoderExpr)
+                (reifyDecoderIn globals scope decoderExpr)
 
         ( "map2", [ fnExpr, d1Expr, d2Expr ] ) ->
             Maybe.map3 DMap2
                 (Scope.close scope fnExpr)
-                (reifyDecoderIn keys scope d1Expr)
-                (reifyDecoderIn keys scope d2Expr)
+                (reifyDecoderIn globals scope d1Expr)
+                (reifyDecoderIn globals scope d2Expr)
 
         ( "map3", [ fnExpr, d1Expr, d2Expr, d3Expr ] ) ->
             map4 DMap3
                 (Scope.close scope fnExpr)
-                (reifyDecoderIn keys scope d1Expr)
-                (reifyDecoderIn keys scope d2Expr)
-                (reifyDecoderIn keys scope d3Expr)
+                (reifyDecoderIn globals scope d1Expr)
+                (reifyDecoderIn globals scope d2Expr)
+                (reifyDecoderIn globals scope d3Expr)
 
         ( "map4", [ fnExpr, d1Expr, d2Expr, d3Expr, d4Expr ] ) ->
             map5 DMap4
                 (Scope.close scope fnExpr)
-                (reifyDecoderIn keys scope d1Expr)
-                (reifyDecoderIn keys scope d2Expr)
-                (reifyDecoderIn keys scope d3Expr)
-                (reifyDecoderIn keys scope d4Expr)
+                (reifyDecoderIn globals scope d1Expr)
+                (reifyDecoderIn globals scope d2Expr)
+                (reifyDecoderIn globals scope d3Expr)
+                (reifyDecoderIn globals scope d4Expr)
 
         ( "map5", [ fnExpr, d1Expr, d2Expr, d3Expr, d4Expr, d5Expr ] ) ->
             Scope.close scope fnExpr
                 |> Maybe.andThen
                     (\fn ->
                         map5 (DMap5 fn)
-                            (reifyDecoderIn keys scope d1Expr)
-                            (reifyDecoderIn keys scope d2Expr)
-                            (reifyDecoderIn keys scope d3Expr)
-                            (reifyDecoderIn keys scope d4Expr)
-                            (reifyDecoderIn keys scope d5Expr)
+                            (reifyDecoderIn globals scope d1Expr)
+                            (reifyDecoderIn globals scope d2Expr)
+                            (reifyDecoderIn globals scope d3Expr)
+                            (reifyDecoderIn globals scope d4Expr)
+                            (reifyDecoderIn globals scope d5Expr)
                     )
 
         ( "andThen", [ lambdaExpr, firstDecoderExpr ] ) ->
-            reifyAndThen keys scope lambdaExpr firstDecoderExpr
+            reifyAndThen globals scope lambdaExpr firstDecoderExpr
 
         ( "loop", [ initialStateExpr, stepFnExpr ] ) ->
-            reifyLoop keys scope initialStateExpr stepFnExpr
+            reifyLoop globals scope initialStateExpr stepFnExpr
 
         ( "Decoder", [ runExpr ] ) ->
-            reifyKernelRead keys scope runExpr
+            reifyKernelRead globals scope runExpr
 
         _ ->
             Nothing
@@ -1546,8 +1546,8 @@ and likewise for the other widths. Returns `Nothing` for any other `run`, or
 when the byte order is not a known constant (`byteOrderOfIsLE`).
 
 -}
-reifyKernelRead : Keys -> Scope -> Mono.MonoExpr -> Maybe DecoderNode
-reifyKernelRead keys scope runExpr =
+reifyKernelRead : Globals -> Scope -> Mono.MonoExpr -> Maybe DecoderNode
+reifyKernelRead globals scope runExpr =
     let
         ( kernel, args ) =
             case resolveLocal scope runExpr of
@@ -1563,7 +1563,7 @@ reifyKernelRead keys scope runExpr =
                             ( Nothing, [] )
 
         ordered toNode isLE =
-            byteOrderOfIsLE keys scope isLE |> Maybe.map toNode
+            byteOrderOfIsLE globals scope isLE |> Maybe.map toNode
 
         -- A length that is an `andThen` parameter can arrive as a `let` alias of it, so an alias of a local is
         -- followed to see the parameter. Any other length stays as written, so that a value a `let` already
@@ -1643,11 +1643,11 @@ inlined `endianness == LE` of the elm/bytes primitives (in either operand
 order, through `Basics.eq` or the `Utils.equal` kernel), or a `Bool` literal.
 Any other expression gives `Nothing`.
 -}
-byteOrderOfIsLE : Keys -> Scope -> Mono.MonoExpr -> Maybe Endianness
-byteOrderOfIsLE keys env isLE =
+byteOrderOfIsLE : Globals -> Scope -> Mono.MonoExpr -> Maybe Endianness
+byteOrderOfIsLE globals env isLE =
     let
         order e =
-            reifyEndianness keys (resolveLocal env e)
+            reifyEndianness globals (resolveLocal env e)
 
         fromComparison a b =
             case ( order a, order b ) of
@@ -1671,7 +1671,7 @@ byteOrderOfIsLE keys env isLE =
         resolved ->
             case flatCall resolved of
                 Just ( fn, [ a, b ] ) ->
-                    if isCoreFunction keys [ ( "Utils", "equal" ) ] ( "Basics", "eq" ) fn then
+                    if isCoreFunction globals [ ( "Utils", "equal" ) ] ( "Basics", "eq" ) fn then
                         fromComparison a b
 
                     else
@@ -1692,8 +1692,8 @@ types, so they are copied onto the reference. When no such application is found,
 as when `expr` is a call of `map`, the result is `asWritten`.
 
 -}
-typedMapFunction : Keys -> Scope -> Mono.MonoExpr -> Mono.MonoExpr -> Mono.MonoExpr -> Mono.MonoExpr
-typedMapFunction keys env expr fnExpr asWritten =
+typedMapFunction : Globals -> Scope -> Mono.MonoExpr -> Mono.MonoExpr -> Mono.MonoExpr -> Mono.MonoExpr
+typedMapFunction globals env expr fnExpr asWritten =
     case fnExpr of
         Mono.MonoVarKernel region prefix home name _ ->
             let
@@ -1703,7 +1703,7 @@ typedMapFunction keys env expr fnExpr asWritten =
                 applicationTypes =
                     case flatCall inner of
                         Just ( fn, [ arg ] ) ->
-                            if isBytesDecodeGlobal keys "Decoder" fn then
+                            if isBytesDecodeGlobal globals "Decoder" fn then
                                 viewInlinedRun env0 arg
                                     |> Maybe.andThen
                                         (\run ->
@@ -1744,21 +1744,21 @@ destructurings of its decoder arguments around it (see `viewAndThen`,
 recognised too. Returns `Nothing` when `expr` is neither, or is one that cannot be
 reified.
 -}
-reifyInlinedCombinator : Keys -> Scope -> Mono.MonoExpr -> Maybe DecoderNode
-reifyInlinedCombinator keys scope expr =
-    case viewAndThen keys scope expr of
+reifyInlinedCombinator : Globals -> Scope -> Mono.MonoExpr -> Maybe DecoderNode
+reifyInlinedCombinator globals scope expr =
+    case viewAndThen globals scope expr of
         Just ( scope1, callbackExpr, decoderExpr ) ->
-            reifyAndThen keys scope1 (resolveLocal scope1 callbackExpr) decoderExpr
+            reifyAndThen globals scope1 (resolveLocal scope1 callbackExpr) decoderExpr
 
         Nothing ->
-            case viewMap keys scope expr of
+            case viewMap globals scope expr of
                 Just ( scope1, fnExpr, decoderExpr ) ->
                     Maybe.map2 DMap
-                        (Scope.close scope1 (typedMapFunction keys scope expr (resolveLocal scope1 fnExpr) fnExpr))
-                        (reifyDecoderIn keys scope1 decoderExpr)
+                        (Scope.close scope1 (typedMapFunction globals scope expr (resolveLocal scope1 fnExpr) fnExpr))
+                        (reifyDecoderIn globals scope1 decoderExpr)
 
                 Nothing ->
-                    viewSucceed keys scope expr
+                    viewSucceed globals scope expr
                         |> Maybe.andThen (\( scope1, valueExpr ) -> Scope.close scope1 valueExpr)
                         |> Maybe.map DSucceed
 
@@ -1773,16 +1773,16 @@ reifyInlinedCombinator keys scope expr =
 first decoder is not recognised or the callback is not a one-parameter lambda
 whose body `reifyAndThenBody` recognises.
 -}
-reifyAndThen : Keys -> Scope -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe DecoderNode
-reifyAndThen keys scope lambdaExpr firstDecoderExpr =
-    case reifyDecoderIn keys scope firstDecoderExpr of
+reifyAndThen : Globals -> Scope -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe DecoderNode
+reifyAndThen globals scope lambdaExpr firstDecoderExpr =
+    case reifyDecoderIn globals scope firstDecoderExpr of
         Nothing ->
             Nothing
 
         Just firstDecoder ->
             case viewUnaryClosure lambdaExpr of
                 Just ( paramName, _, bodyExpr ) ->
-                    reifyAndThenBody keys scope firstDecoder paramName bodyExpr
+                    reifyAndThenBody globals scope firstDecoder paramName bodyExpr
 
                 Nothing ->
                     Nothing
@@ -1800,14 +1800,14 @@ only, so a body that needs it in an expression does not reify (`Scope.close`).
 
 -}
 reifyAndThenBody :
-    Keys
+    Globals
     -> Scope
     -> DecoderNode
     -> Name
     -> Mono.MonoExpr
     -> Maybe DecoderNode
-reifyAndThenBody keys scope firstDecoder paramName bodyExpr =
-    case matchLengthPrefixedPattern keys paramName bodyExpr of
+reifyAndThenBody globals scope firstDecoder paramName bodyExpr =
+    case matchLengthPrefixedPattern globals paramName bodyExpr of
         Just patternConstructor ->
             case decoderToLengthDecoder firstDecoder of
                 Just lenDecoder ->
@@ -1824,7 +1824,7 @@ reifyAndThenBody keys scope firstDecoder paramName bodyExpr =
             in
             Maybe.map2 (DAndThen firstDecoder)
                 (Scope.parameter paramName bodyScope)
-                (reifyDecoderIn keys bodyScope bodyExpr)
+                (reifyDecoderIn globals bodyScope bodyExpr)
 
 
 {-| Returns `DLengthPrefixedString` or `DLengthPrefixedBytes` when `bodyExpr` is
@@ -1832,17 +1832,17 @@ a direct call of the `Bytes.Decode` global `string` or `bytes` whose one
 argument is the local variable `paramName`.
 -}
 matchLengthPrefixedPattern :
-    Keys
+    Globals
     -> String
     -> Mono.MonoExpr
     -> Maybe (LengthDecoder -> DecoderNode)
-matchLengthPrefixedPattern keys paramName bodyExpr =
+matchLengthPrefixedPattern globals paramName bodyExpr =
     case bodyExpr of
         Mono.MonoCall _ func [ argExpr ] _ _ ->
             case func of
                 Mono.MonoVarGlobal _ specId _ ->
-                    case Reads.inSlice specId keys of
-                        Just ( Mono.Global (ModuleName.Canonical pkg moduleName) name, _ ) ->
+                    case Reads.inSlice specId globals of
+                        Just (Mono.Global (ModuleName.Canonical pkg moduleName) name) ->
                             if pkg == Pkg.bytes && moduleName == "Bytes.Decode" then
                                 if isParamRef paramName argExpr then
                                     case name of
@@ -1967,21 +1967,21 @@ to the closure of their `elm/bytes` body. `<=`, `==`, `-`, `::` and
 `List.reverse` are recognised as the elm/core globals or as kernels.
 
 -}
-reifyLoop : Keys -> Scope -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe DecoderNode
-reifyLoop keys scope initialStateExpr stepFnExpr =
+reifyLoop : Globals -> Scope -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe DecoderNode
+reifyLoop globals scope initialStateExpr stepFnExpr =
     case resolveLocal scope initialStateExpr of
         Mono.MonoTupleCreate _ (Mono.T2 countExpr accInit) _ ->
             if isEmptyList (resolveLocal scope accInit) then
                 Maybe.map2 (\count ( order, item ) -> DCountLoop count order item)
                     (countSourceOf scope countExpr)
-                    (matchCountStep keys scope stepFnExpr)
+                    (matchCountStep globals scope stepFnExpr)
 
             else
                 Nothing
 
         initial ->
             if isEmptyList initial then
-                matchSentinelStep keys scope stepFnExpr
+                matchSentinelStep globals scope stepFnExpr
                     |> Maybe.map (\( sentinel, order, item ) -> DSentinelLoop sentinel order item)
 
             else
@@ -2083,8 +2083,8 @@ The function takes the state apart into the count and the list. More than one na
 `\\(( n, xs ) as st) -> let ( k, _ ) = st in ...`, and any of them is accepted wherever the part is expected.
 
 -}
-matchCountStep : Keys -> Scope -> Mono.MonoExpr -> Maybe ( IR.ListOrder, IR.FixedRead )
-matchCountStep keys env0 stepFnExpr =
+matchCountStep : Globals -> Scope -> Mono.MonoExpr -> Maybe ( IR.ListOrder, IR.FixedRead )
+matchCountStep globals env0 stepFnExpr =
     case viewUnaryClosure (resolveLocal env0 stepFnExpr) of
         Just ( stateName, _, body ) ->
             let
@@ -2101,10 +2101,10 @@ matchCountStep keys env0 stepFnExpr =
             in
             case inner of
                 Mono.MonoIf [ ( cond, thenExpr ) ] elseExpr _ ->
-                    if isCountExhausted keys env (PartOf state 0) cond then
+                    if isCountExhausted globals env (PartOf state 0) cond then
                         Maybe.map2 Tuple.pair
-                            (matchDoneSucceed keys env (PartOf state 1) thenExpr)
-                            (matchCountContinue keys env (PartOf state 0) (PartOf state 1) elseExpr)
+                            (matchDoneSucceed globals env (PartOf state 1) thenExpr)
+                            (matchCountContinue globals env (PartOf state 0) (PartOf state 1) elseExpr)
 
                     else
                         Nothing
@@ -2118,11 +2118,11 @@ matchCountStep keys env0 stepFnExpr =
 
 {-| Returns whether `cond` is `n <= 0`.
 -}
-isCountExhausted : Keys -> Scope -> Value -> Mono.MonoExpr -> Bool
-isCountExhausted keys env n cond =
+isCountExhausted : Globals -> Scope -> Value -> Mono.MonoExpr -> Bool
+isCountExhausted globals env n cond =
     case flatCall (resolveLocal env cond) of
         Just ( fn, [ lhs, rhs ] ) ->
-            isCoreFunction keys [ ( "Utils", "le" ), ( "Basics", "le" ) ] ( "Basics", "le" ) fn
+            isCoreFunction globals [ ( "Utils", "le" ), ( "Basics", "le" ) ] ( "Basics", "le" ) fn
                 && isValue env n lhs
                 && isIntLiteral env 0 rhs
 
@@ -2133,9 +2133,9 @@ isCountExhausted keys env n cond =
 {-| Matches the `else` branch of a count loop,
 `map (\x -> Loop ( n - 1, x :: acc )) item`, returning the item read.
 -}
-matchCountContinue : Keys -> Scope -> Value -> Value -> Mono.MonoExpr -> Maybe IR.FixedRead
-matchCountContinue keys env0 n acc expr =
-    viewMap keys env0 expr
+matchCountContinue : Globals -> Scope -> Value -> Value -> Mono.MonoExpr -> Maybe IR.FixedRead
+matchCountContinue globals env0 n acc expr =
+    viewMap globals env0 expr
         |> Maybe.andThen
             (\( env, fnExpr, itemExpr ) ->
                 case viewUnaryClosure (resolveLocal env fnExpr) of
@@ -2148,10 +2148,10 @@ matchCountContinue keys env0 n acc expr =
                             ( fnEnv, loopExpr ) =
                                 peelBindings itemScope fnBody
                         in
-                        case viewCtorArg keys fnEnv "Loop" loopExpr |> Maybe.map (resolveLocal fnEnv) of
+                        case viewCtorArg globals fnEnv "Loop" loopExpr |> Maybe.map (resolveLocal fnEnv) of
                             Just (Mono.MonoTupleCreate _ (Mono.T2 nextCount nextAcc) _) ->
-                                if isDecrement keys fnEnv n nextCount && isConsOnto keys fnEnv (Variable (Scope.local x itemScope)) acc nextAcc then
-                                    fixedWidthItem keys env itemExpr
+                                if isDecrement globals fnEnv n nextCount && isConsOnto globals fnEnv (Variable (Scope.local x itemScope)) acc nextAcc then
+                                    fixedWidthItem globals env itemExpr
 
                                 else
                                     Nothing
@@ -2166,11 +2166,11 @@ matchCountContinue keys env0 n acc expr =
 
 {-| Returns whether `expr` is `n - 1`.
 -}
-isDecrement : Keys -> Scope -> Value -> Mono.MonoExpr -> Bool
-isDecrement keys env n expr =
+isDecrement : Globals -> Scope -> Value -> Mono.MonoExpr -> Bool
+isDecrement globals env n expr =
     case flatCall (resolveLocal env expr) of
         Just ( fn, [ lhs, rhs ] ) ->
-            isCoreFunction keys [ ( "Basics", "sub" ) ] ( "Basics", "sub" ) fn
+            isCoreFunction globals [ ( "Basics", "sub" ) ] ( "Basics", "sub" ) fn
                 && isValue env n lhs
                 && isIntLiteral env 1 rhs
 
@@ -2180,11 +2180,11 @@ isDecrement keys env n expr =
 
 {-| Returns whether `expr` is `x :: acc`.
 -}
-isConsOnto : Keys -> Scope -> Value -> Value -> Mono.MonoExpr -> Bool
-isConsOnto keys env x acc expr =
+isConsOnto : Globals -> Scope -> Value -> Value -> Mono.MonoExpr -> Bool
+isConsOnto globals env x acc expr =
     case flatCall (resolveLocal env expr) of
         Just ( fn, [ hd, tl ] ) ->
-            isCoreListFunction keys "cons" fn
+            isCoreListFunction globals "cons" fn
                 && isValue env x hd
                 && isValue env acc tl
 
@@ -2195,12 +2195,12 @@ isConsOnto keys env x acc expr =
 {-| Matches `succeed (Done result)` where `result` is `acc` or
 `List.reverse acc`, returning the order of the list it returns.
 -}
-matchDoneSucceed : Keys -> Scope -> Value -> Mono.MonoExpr -> Maybe IR.ListOrder
-matchDoneSucceed keys env0 acc expr =
-    viewSucceed keys env0 expr
+matchDoneSucceed : Globals -> Scope -> Value -> Mono.MonoExpr -> Maybe IR.ListOrder
+matchDoneSucceed globals env0 acc expr =
+    viewSucceed globals env0 expr
         |> Maybe.andThen
             (\( env, value ) ->
-                viewCtorArg keys env "Done" value
+                viewCtorArg globals env "Done" value
                     |> Maybe.andThen
                         (\result ->
                             if isValue env acc result then
@@ -2209,7 +2209,7 @@ matchDoneSucceed keys env0 acc expr =
                             else
                                 case flatCall (resolveLocal env result) of
                                     Just ( fn, [ arg ] ) ->
-                                        if isCoreListFunction keys "reverse" fn && isValue env acc arg then
+                                        if isCoreListFunction globals "reverse" fn && isValue env acc arg then
                                             Just IR.InReadOrder
 
                                         else
@@ -2224,8 +2224,8 @@ matchDoneSucceed keys env0 acc expr =
 {-| Matches the step function of a sentinel loop (see `reifyLoop`), returning
 the sentinel, the order of the list it builds and its item read.
 -}
-matchSentinelStep : Keys -> Scope -> Mono.MonoExpr -> Maybe ( Int, IR.ListOrder, IR.FixedRead )
-matchSentinelStep keys env0 stepFnExpr =
+matchSentinelStep : Globals -> Scope -> Mono.MonoExpr -> Maybe ( Int, IR.ListOrder, IR.FixedRead )
+matchSentinelStep globals env0 stepFnExpr =
     case viewUnaryClosure (resolveLocal env0 stepFnExpr) of
         Just ( acc, _, body ) ->
             let
@@ -2233,8 +2233,8 @@ matchSentinelStep keys env0 stepFnExpr =
                 accScope =
                     Scope.bindOther acc env0
             in
-            viewAndThen keys accScope body
-                |> Maybe.andThen (matchSentinelCallback keys (Variable (Scope.local acc accScope)))
+            viewAndThen globals accScope body
+                |> Maybe.andThen (matchSentinelCallback globals (Variable (Scope.local acc accScope)))
 
         Nothing ->
             Nothing
@@ -2242,8 +2242,8 @@ matchSentinelStep keys env0 stepFnExpr =
 
 {-| Matches the callback and item read of a sentinel loop's `andThen`.
 -}
-matchSentinelCallback : Keys -> Value -> ( Scope, Mono.MonoExpr, Mono.MonoExpr ) -> Maybe ( Int, IR.ListOrder, IR.FixedRead )
-matchSentinelCallback keys acc ( env, callbackExpr, itemExpr ) =
+matchSentinelCallback : Globals -> Value -> ( Scope, Mono.MonoExpr, Mono.MonoExpr ) -> Maybe ( Int, IR.ListOrder, IR.FixedRead )
+matchSentinelCallback globals acc ( env, callbackExpr, itemExpr ) =
     case viewUnaryClosure (resolveLocal env callbackExpr) of
         Just ( bName, _, cbBody ) ->
             let
@@ -2261,10 +2261,10 @@ matchSentinelCallback keys acc ( env, callbackExpr, itemExpr ) =
             case inner of
                 Mono.MonoIf [ ( cond, thenExpr ) ] elseExpr _ ->
                     Maybe.map3 (\sentinel order item -> ( sentinel, order, item ))
-                        (sentinelOf keys cbEnv b cond)
-                        (matchDoneSucceed keys cbEnv acc thenExpr)
-                        (if matchSentinelContinue keys cbEnv b acc elseExpr then
-                            integerItem keys env itemExpr
+                        (sentinelOf globals cbEnv b cond)
+                        (matchDoneSucceed globals cbEnv acc thenExpr)
+                        (if matchSentinelContinue globals cbEnv b acc elseExpr then
+                            integerItem globals env itemExpr
 
                          else
                             Nothing
@@ -2280,11 +2280,11 @@ matchSentinelCallback keys acc ( env, callbackExpr, itemExpr ) =
 {-| Returns the sentinel `s` when `cond` is `b == s` or `s == b` with `s` an
 `Int` literal.
 -}
-sentinelOf : Keys -> Scope -> Value -> Mono.MonoExpr -> Maybe Int
-sentinelOf keys env b cond =
+sentinelOf : Globals -> Scope -> Value -> Mono.MonoExpr -> Maybe Int
+sentinelOf globals env b cond =
     case flatCall (resolveLocal env cond) of
         Just ( fn, [ lhs, rhs ] ) ->
-            if isCoreFunction keys [ ( "Utils", "equal" ), ( "Utils", "eq" ), ( "Basics", "eq" ) ] ( "Basics", "eq" ) fn then
+            if isCoreFunction globals [ ( "Utils", "equal" ), ( "Utils", "eq" ), ( "Basics", "eq" ) ] ( "Basics", "eq" ) fn then
                 if isValue env b lhs then
                     intLiteral env rhs
 
@@ -2303,13 +2303,13 @@ sentinelOf keys env b cond =
 
 {-| Returns whether `expr` is `succeed (Loop (b :: acc))`.
 -}
-matchSentinelContinue : Keys -> Scope -> Value -> Value -> Mono.MonoExpr -> Bool
-matchSentinelContinue keys env0 b acc expr =
-    case viewSucceed keys env0 expr of
+matchSentinelContinue : Globals -> Scope -> Value -> Value -> Mono.MonoExpr -> Bool
+matchSentinelContinue globals env0 b acc expr =
+    case viewSucceed globals env0 expr of
         Just ( env, value ) ->
-            case viewCtorArg keys env "Loop" value of
+            case viewCtorArg globals env "Loop" value of
                 Just next ->
-                    isConsOnto keys env b acc next
+                    isConsOnto globals env b acc next
 
                 Nothing ->
                     False
@@ -2321,18 +2321,18 @@ matchSentinelContinue keys env0 b acc expr =
 {-| Returns the item read of a loop when `itemExpr` reifies to one fixed-width
 read, and `Nothing` otherwise.
 -}
-fixedWidthItem : Keys -> Scope -> Mono.MonoExpr -> Maybe IR.FixedRead
-fixedWidthItem keys env itemExpr =
-    reifyDecoderIn keys env (resolveLocal env itemExpr)
+fixedWidthItem : Globals -> Scope -> Mono.MonoExpr -> Maybe IR.FixedRead
+fixedWidthItem globals env itemExpr =
+    reifyDecoderIn globals env (resolveLocal env itemExpr)
         |> Maybe.andThen asFixedRead
 
 
 {-| Returns the item read of a sentinel loop when `itemExpr` reifies to one
 fixed-width integer read, and `Nothing` otherwise.
 -}
-integerItem : Keys -> Scope -> Mono.MonoExpr -> Maybe IR.FixedRead
-integerItem keys env itemExpr =
-    fixedWidthItem keys env itemExpr
+integerItem : Globals -> Scope -> Mono.MonoExpr -> Maybe IR.FixedRead
+integerItem globals env itemExpr =
+    fixedWidthItem globals env itemExpr
         |> Maybe.andThen
             (\read ->
                 case read of
@@ -2394,18 +2394,18 @@ asFixedRead node =
 {-| Returns the value when `expr` is `succeed value`, as a call or inlined as
 `Decoder (\_ offset -> ( offset, value ))`.
 -}
-viewSucceed : Keys -> Scope -> Mono.MonoExpr -> Maybe ( Scope, Mono.MonoExpr )
-viewSucceed keys env0 expr =
+viewSucceed : Globals -> Scope -> Mono.MonoExpr -> Maybe ( Scope, Mono.MonoExpr )
+viewSucceed globals env0 expr =
     let
         ( env, inner ) =
             peelBindings env0 (resolveLocal env0 expr)
     in
     case flatCall inner of
         Just ( fn, [ arg ] ) ->
-            if isBytesDecodeGlobal keys "succeed" fn then
+            if isBytesDecodeGlobal globals "succeed" fn then
                 Just ( env, arg )
 
-            else if isBytesDecodeGlobal keys "Decoder" fn then
+            else if isBytesDecodeGlobal globals "Decoder" fn then
                 case resolveLocal env arg of
                     Mono.MonoClosure info body _ ->
                         case info.params of
@@ -2477,22 +2477,22 @@ call or inlined as
         )
 
 -}
-viewMap : Keys -> Scope -> Mono.MonoExpr -> Maybe ( Scope, Mono.MonoExpr, Mono.MonoExpr )
-viewMap keys env0 expr =
+viewMap : Globals -> Scope -> Mono.MonoExpr -> Maybe ( Scope, Mono.MonoExpr, Mono.MonoExpr )
+viewMap globals env0 expr =
     let
         ( env, inner ) =
             peelBindings env0 (resolveLocal env0 expr)
     in
     case flatCall inner of
         Just ( fn, [ fnExpr, decoderExpr ] ) ->
-            if isBytesDecodeGlobal keys "map" fn then
+            if isBytesDecodeGlobal globals "map" fn then
                 Just ( env, fnExpr, decoderExpr )
 
             else
                 Nothing
 
         Just ( fn, [ arg ] ) ->
-            if isBytesDecodeGlobal keys "Decoder" fn then
+            if isBytesDecodeGlobal globals "Decoder" fn then
                 viewInlinedRun env arg
                     |> Maybe.andThen
                         (\run ->
@@ -2589,22 +2589,22 @@ appliedFunction env call mapFn arg =
         )
 
 -}
-viewAndThen : Keys -> Scope -> Mono.MonoExpr -> Maybe ( Scope, Mono.MonoExpr, Mono.MonoExpr )
-viewAndThen keys env0 expr =
+viewAndThen : Globals -> Scope -> Mono.MonoExpr -> Maybe ( Scope, Mono.MonoExpr, Mono.MonoExpr )
+viewAndThen globals env0 expr =
     let
         ( env, inner ) =
             peelBindings env0 (resolveLocal env0 expr)
     in
     case flatCall inner of
         Just ( fn, [ callbackExpr, decoderExpr ] ) ->
-            if isBytesDecodeGlobal keys "andThen" fn then
+            if isBytesDecodeGlobal globals "andThen" fn then
                 Just ( env, callbackExpr, decoderExpr )
 
             else
                 Nothing
 
         Just ( fn, [ arg ] ) ->
-            if isBytesDecodeGlobal keys "Decoder" fn then
+            if isBytesDecodeGlobal globals "Decoder" fn then
                 viewInlinedRun env arg
                     |> Maybe.andThen
                         (\run ->
@@ -2745,11 +2745,11 @@ unboxedRoot env name =
 {-| Returns the argument when `expr` is a call of the `Bytes.Decode`
 constructor `ctorName` (`Done` or `Loop`) to one argument.
 -}
-viewCtorArg : Keys -> Scope -> String -> Mono.MonoExpr -> Maybe Mono.MonoExpr
-viewCtorArg keys env ctorName expr =
+viewCtorArg : Globals -> Scope -> String -> Mono.MonoExpr -> Maybe Mono.MonoExpr
+viewCtorArg globals env ctorName expr =
     case flatCall (resolveLocal env expr) of
         Just ( fn, [ arg ] ) ->
-            if isBytesDecodeGlobal keys ctorName fn then
+            if isBytesDecodeGlobal globals ctorName fn then
                 Just arg
 
             else
@@ -2849,12 +2849,12 @@ isIntLiteral env value expr =
 
 {-| Returns whether `fn` is the `Bytes.Decode` global `name`.
 -}
-isBytesDecodeGlobal : Keys -> String -> Mono.MonoExpr -> Bool
-isBytesDecodeGlobal keys name fn =
+isBytesDecodeGlobal : Globals -> String -> Mono.MonoExpr -> Bool
+isBytesDecodeGlobal globals name fn =
     case fn of
         Mono.MonoVarGlobal _ specId _ ->
-            case Reads.inSlice specId keys of
-                Just ( Mono.Global (ModuleName.Canonical pkg moduleName) globalName, _ ) ->
+            case Reads.inSlice specId globals of
+                Just (Mono.Global (ModuleName.Canonical pkg moduleName) globalName) ->
                     pkg == Pkg.bytes && moduleName == "Bytes.Decode" && globalName == name
 
                 _ ->
@@ -2867,15 +2867,15 @@ isBytesDecodeGlobal keys name fn =
 {-| Returns whether `fn` is the elm/core global `( moduleName, name )` or a
 kernel whose home and name are in `kernels`.
 -}
-isCoreFunction : Keys -> List ( String, String ) -> ( String, String ) -> Mono.MonoExpr -> Bool
-isCoreFunction keys kernels ( moduleName, name ) fn =
+isCoreFunction : Globals -> List ( String, String ) -> ( String, String ) -> Mono.MonoExpr -> Bool
+isCoreFunction globals kernels ( moduleName, name ) fn =
     case fn of
         Mono.MonoVarKernel _ _ home kernelName _ ->
             List.member ( home, kernelName ) kernels
 
         Mono.MonoVarGlobal _ specId _ ->
-            case Reads.inSlice specId keys of
-                Just ( Mono.Global (ModuleName.Canonical pkg globalModule) globalName, _ ) ->
+            case Reads.inSlice specId globals of
+                Just (Mono.Global (ModuleName.Canonical pkg globalModule) globalName) ->
                     pkg == Pkg.core && globalModule == moduleName && globalName == name
 
                 _ ->
@@ -2888,9 +2888,9 @@ isCoreFunction keys kernels ( moduleName, name ) fn =
 {-| Returns whether `fn` is `List.name` (`cons` or `reverse`), as the
 elm/core global or the `List` kernel of that name.
 -}
-isCoreListFunction : Keys -> String -> Mono.MonoExpr -> Bool
-isCoreListFunction keys name fn =
-    isCoreFunction keys [ ( "List", name ) ] ( "List", name ) fn
+isCoreListFunction : Globals -> String -> Mono.MonoExpr -> Bool
+isCoreListFunction globals name fn =
+    isCoreFunction globals [ ( "List", name ) ] ( "List", name ) fn
 
 
 {-| Applies `fn` to the four values when all are present, as `Maybe.map4`

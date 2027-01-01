@@ -66,14 +66,14 @@ and `callEdges` are not extended.
 -}
 run : { minNodes : Int, maxHoists : Int, dataOnly : Bool } -> Mono.MonoGraph -> ( Mono.MonoGraph, CafHoist.Stats )
 run cfg (Mono.MonoGraph g) =
-    if Array.length g.nodes /= g.registry.nextId || Array.length g.registry.reverseMapping /= g.registry.nextId then
+    if Array.length g.nodes /= g.registry.nextId || Registry.size g.registry /= g.registry.nextId then
         crash
             ("CafHoist: "
                 ++ String.fromInt g.registry.nextId
                 ++ " specs, but "
                 ++ String.fromInt (Array.length g.nodes)
                 ++ " nodes and "
-                ++ String.fromInt (Array.length g.registry.reverseMapping)
+                ++ String.fromInt (Registry.size g.registry)
                 ++ " registry entries"
             )
 
@@ -413,11 +413,11 @@ homeOf registry specId =
             home
 
         Nothing ->
-            case Registry.keyOf specId registry of
-                ( Mono.Global home _, _ ) ->
+            case Registry.globalOf specId registry of
+                Mono.Global home _ ->
                     home
 
-                ( Mono.Accessor _, _ ) ->
+                Mono.Accessor _ ->
                     ModuleName.Canonical Pkg.kernel "CafHoist"
 
 
@@ -854,18 +854,18 @@ allSymbols : Mono.SpecializationRegistry -> Reads.SpecTable String
 allSymbols registry =
     Reads.fromRegistry registry
         "symbol"
-        (Array.indexedMap (\specId -> Maybe.map (\_ -> StableNames.symbolOf registry specId)) registry.reverseMapping)
+        (Array.indexedMap (\specId -> Maybe.map (\_ -> StableNames.symbolOf registry specId)) (Registry.globals registry))
 
 
 {-| Returns the specs of a registry that are globals of the `elm/bytes`
 package.
 -}
 bytesPackageSpecs : Mono.SpecializationRegistry -> Reads.SpecSet
-bytesPackageSpecs ({ reverseMapping } as registry) =
+bytesPackageSpecs registry =
     Array.foldl
         (\entry ( i, acc ) ->
             case entry of
-                Just ( Mono.Global (ModuleName.Canonical pkg _) _, _ ) ->
+                Just (Mono.Global (ModuleName.Canonical pkg _) _) ->
                     if pkg == ( "elm", "bytes" ) then
                         ( i + 1, BitSet.insert i acc )
 
@@ -875,7 +875,7 @@ bytesPackageSpecs ({ reverseMapping } as registry) =
                 _ ->
                     ( i + 1, acc )
         )
-        ( 0, BitSet.emptyWithSize (Array.length reverseMapping) )
-        reverseMapping
+        ( 0, BitSet.emptyWithSize (Registry.size registry) )
+        (Registry.globals registry)
         |> Tuple.second
         |> Reads.setFromRegistry registry "of elm/bytes"

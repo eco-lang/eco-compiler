@@ -26,6 +26,7 @@ import Compiler.Facts.GivenRows as GivenRows
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.IR.Mono.Reads as Reads
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.MonoOpt.AbiCloning as AbiCloning
@@ -87,7 +88,7 @@ abiCloningPass rows { reverseWalk, census, report, stableKinds } ((Mono.MonoGrap
         hostGlobalOf : Mono.SpecId -> String
         hostGlobalOf specId =
             if census then
-                hostGlobalAt record.registry.reverseMapping specId
+                hostGlobalAt record.registry specId
 
             else
                 "?"
@@ -173,7 +174,7 @@ tablesWith loaded made index rows (Mono.MonoGraph record) =
     { members = GivenRows.membersTable rows (Mono.MonoGraph record) "members" index
     , origins = Reads.membersFromAll (Reads.tablesOf (Mono.MonoGraph record)) "origins" record.lssMemberOrigins
     , kinds = Reads.membersFromAll (Reads.tablesOf (Mono.MonoGraph record)) "kinds" record.lssMemberHashes
-    , candidates = Reads.globalsFromRegistry record.registry "candidates" (candidatesByGlobal record.registry)
+    , candidates = Reads.candidatesOf "candidates" (\specId tipe -> { specId = specId, tipe = tipe }) record.registry
     , signatures = GivenRows.finalTableOf loaded "signature" (\() -> Array.map (Maybe.andThen AbiCloning.signatureOf) record.nodes) .signatures rows
     , templates = templatesOf record.registry
     , texts =
@@ -195,34 +196,7 @@ tablesWith loaded made index rows (Mono.MonoGraph record) =
 -}
 templatesOf : Mono.SpecializationRegistry -> Reads.SpecTable ( Name, Name )
 templatesOf registry =
-    Reads.fromRegistry registry "template" (Array.map (Maybe.andThen (Tuple.first >> AbiCloning.templateNameOf)) registry.reverseMapping)
-
-
-{-| Returns the specializations of each global, by `Reads.globalKey`, with the greatest SpecId first.
--}
-candidatesByGlobal : Mono.SpecializationRegistry -> Dict ( String, String ) (List AbiCloning.Candidate)
-candidatesByGlobal registry =
-    Tuple.second
-        (Array.foldl
-            (\maybeEntry ( specId, acc ) ->
-                ( specId + 1
-                , case maybeEntry of
-                    Just ( global, tipe ) ->
-                        Dict.update (Reads.globalKey global)
-                            (\others ->
-                                { specId = specId, tipe = tipe }
-                                    :: Maybe.withDefault [] others
-                                    |> Just
-                            )
-                            acc
-
-                    Nothing ->
-                        acc
-                )
-            )
-            ( 0, Dict.empty )
-            registry.reverseMapping
-        )
+    Reads.fromRegistry registry "template" (Array.map (Maybe.andThen AbiCloning.templateNameOf) (Registry.globals registry))
 
 
 {-| Returns what writes specializations and members in fingerprints. A specialization that the registry has neither a symbol nor a
@@ -237,8 +211,8 @@ namesOf _ (Mono.MonoGraph record) =
 
         symbolIfKnown : Mono.SpecId -> Maybe String
         symbolIfKnown specId =
-            case ( Array.get specId registry.symbols, Array.get specId registry.reverseMapping ) of
-                ( Just "", Just (Just _) ) ->
+            case ( Array.get specId registry.symbols, Registry.has specId registry ) of
+                ( Just "", True ) ->
                     Just (StableNames.symbolOf registry specId)
 
                 ( Just "", _ ) ->
@@ -247,7 +221,7 @@ namesOf _ (Mono.MonoGraph record) =
                 ( Just symbol, _ ) ->
                     Just symbol
 
-                ( Nothing, Just (Just _) ) ->
+                ( Nothing, True ) ->
                     Just (StableNames.symbolOf registry specId)
 
                 ( Nothing, _ ) ->
@@ -256,7 +230,7 @@ namesOf _ (Mono.MonoGraph record) =
     { symbols =
         Reads.fromRegistry registry
             "symbol"
-            (Array.initialize (max (Array.length registry.symbols) (Array.length registry.reverseMapping)) symbolIfKnown)
+            (Array.initialize (max (Array.length registry.symbols) (Registry.size registry)) symbolIfKnown)
     , members = Reads.membersFromAll (Reads.tablesOf (Mono.MonoGraph record)) "member hashes" record.lssMemberHashes
     }
 
@@ -425,7 +399,7 @@ calledHomes ((Mono.MonoGraph record) as graph) =
                     listFunction : Maybe Mono.MonoType
                     listFunction =
                         if Dict.member specId listFunctions then
-                            Array.get specId record.registry.reverseMapping |> Maybe.andThen identity |> Maybe.map Tuple.second
+                            Registry.lookupSpecKey specId record.registry |> Maybe.map Tuple.second
 
                         else
                             Nothing
@@ -496,13 +470,13 @@ withForwarders ctx nodes (Mono.MonoGraph g) =
 {-| Returns the comparable key of the global that SpecId `specId` specializes, or
 `"?"` when the registry has no entry for it.
 -}
-hostGlobalAt : Array (Maybe ( Mono.Global, Mono.MonoType )) -> Int -> String
-hostGlobalAt reverseMapping specId =
-    case Array.get specId reverseMapping of
-        Just (Just ( global, _ )) ->
+hostGlobalAt : Mono.SpecializationRegistry -> Int -> String
+hostGlobalAt registry specId =
+    case Registry.globalAt specId registry of
+        Just global ->
             Mono.toComparableGlobal global
 
-        _ ->
+        Nothing ->
             "?"
 
 

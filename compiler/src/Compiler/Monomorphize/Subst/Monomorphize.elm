@@ -96,7 +96,7 @@ monomorphizeWithLimitsAssigned stableNames limits entryPointName globalTypeEnv a
             DMap.map (\_ -> BindingTypes.usesAtBindingType) nodesAtUse
 
         mvarEnv =
-            State.initMVarEnv assigned.mvarState.nextId assigned.mvarState.superVars
+            State.initMVarEnv TypeIds.runMVarId assigned.mvarState.superVars
     in
     case EntryPrep.findEntryPointId assigned.entryHome entryPointName nodesWithIds of
         Nothing ->
@@ -176,7 +176,7 @@ monomorphizeFromEntryWith stableNames limits flags mainGlobal mainType globalTyp
                             Prune.pruneUnreachableSpecs finalState.ctx.mvarEnv finalState.ctx.globalTypeEnv (Contribution.ofNodes raw.nodes) rawGraph
             in
             if stableNames then
-                Ok (MemberNames.nameSpecsWithoutMembers { nodes = nodes, freeLocals = Array.empty, annotations = annotations, typeEnv = globalTypeEnv } (FreeLocals.lambdaHolders nodes) rawGraph prunedGraph)
+                Ok (MemberNames.nameSpecsWithoutMembers { node = \g -> DMap.get TOpt.toComparableGlobal g nodes, bodies = \_ -> Nothing, freeLocals = Dict.empty, annotations = annotations, typeEnv = globalTypeEnv } (FreeLocals.lambdaHolders nodes) rawGraph prunedGraph)
 
             else
                 Ok prunedGraph
@@ -300,7 +300,7 @@ assembleRawGraphFrom finalAccum lambdaCounter mainSpecIdVal flagsDecoderSpecId f
     in
     Mono.MonoGraph
         { nodes = nodesArray
-        , registry = { nextId = finalAccum.registry.nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = finalAccum.registry.reverseMapping, countByGlobal = Kv.empty, symbols = finalAccum.registry.symbols, lambdaPlaces = finalAccum.registry.lambdaPlaces, unitModules = finalAccum.registry.unitModules }
+        , registry = { nextId = finalAccum.registry.nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = finalAccum.registry.reverseMapping, unfiled = Array.empty, countByGlobal = Kv.empty, symbols = finalAccum.registry.symbols, lambdaPlaces = finalAccum.registry.lambdaPlaces, unitModules = finalAccum.registry.unitModules }
         , main = mainInfo
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = lambdaCounter

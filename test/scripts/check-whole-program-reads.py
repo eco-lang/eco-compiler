@@ -7,7 +7,7 @@ sites that ask. What it cannot see is checked here, by reading the source:
 
   1. The graph. A module that is not listed below does not name MonoGraph or SpecializationRegistry, uses none of the functions of
      Reads for whole-program steps (fromAll and those after it, and those that say what is loaded), and imports no whole-program module, nor one outside these folders that
-     has the graph (GRAPH_HELPERS has the exceptions). The two of these functions that crash
+     has the graph (GRAPH_HELPERS has the exceptions, and NARROW_IMPORTS the names that a module may use of one that it may not import otherwise). The two of these functions that crash
      on what is not loaded have lists of their own (CRASHING), which also hold for the whole-program modules.
   2. Plain tables. Such a module has no BitSet, Kv, Dict by SpecId or Int, Array of Maybe, List of SpecIds or of pairs with one, function from SpecId, function to
      Maybe or Bool from text or a number, or name for one of these from another module, which could be a table by SpecId that
@@ -28,6 +28,10 @@ sites that ask. What it cannot see is checked here, by reading the source:
   6. The stored rows. The files of Compiler.Facts are read by a build with other numbers. So no type of their form (STORED) has a SpecId, the number of
      a closure or of a type variable, a source position, a type or a function, and the encoders of the rows (STORED_ROWS) do not write such a
      number with `int`. They write it with specE, lambdaE, memberE or typeE, which give it a stable name, and no position at all.
+
+  7. The registry. The type of a specialization of the state file may not be read (Registry.Unfiled), and `reverseMapping` has Nothing for it as for one
+     that does not exist. So a module after the monomorphizer asks Compiler.IR.Mono.Registry, which has an answer for each. Only the modules in
+     MAKES_REGISTRY, which put entries into it, name `reverseMapping`.
 
 Rules 1, 2 and 5 are for Compiler/MonoOpt, Compiler/GenerateMlir and Compiler/Pipeline, 3 and 4 for all of compiler/src.
 
@@ -53,9 +57,19 @@ import sys
 
 READS = "Compiler.IR.Mono.Reads"
 SCOPE = ("Compiler.MonoOpt.", "Compiler.GenerateMlir.", "Compiler.Pipeline.")
+# The modules after the monomorphizer that name `reverseMapping` (rule 7): each writes entries of specializations that it makes, or puts a graph together.
+MAKES_REGISTRY = {
+    "Compiler.IR.Mono", "Compiler.IR.Mono.Registry",
+    "Compiler.IR.Mono.Reads",  # hands it on as it is when everything is filed
+    "Compiler.MonoOpt.GlobalOptimize", "Compiler.MonoOpt.CafHoistRun", "Compiler.MonoOpt.LambdaHomeRun", "Compiler.MonoOpt.AbiCloningRun",
+    "Compiler.MonoOpt.EraseWrappersRun",  # erases the types that are filed
+    "Compiler.Facts.PartialRun", "Compiler.Facts.Gather",
+    "Compiler.Facts.Assemble",  # the specializations that later steps made
+}
+
 WHOLE_ONLY = ["fromAll", "fromSome", "setFromAll", "loadedOnly", "setLoadedOnly", "setNoneLoaded", "countAll", "wholeRows", "membersFromAll", "membersMade",
               "membersLoadedOnly", "membersNoneLoaded", "globalsFromAll", "globalsLoadedOnly", "lambdasFromAll", "lambdasLoadedOnly", "everythingLoaded", "wholeAnswer",
-              "Loaded", "loadedOf", "partOf", "everything", "onlySpecs", "wholeOnly", "completeRows", "fromRegistry", "setFromRegistry", "globalsFromRegistry",
+              "Loaded", "loadedOf", "partOf", "everything", "onlySpecs", "wholeOnly", "completeRows", "fromRegistry", "candidatesOf", "setFromRegistry",
               # Beside the rows of an earlier build (Compiler.Facts.GivenRows): what is loaded of the tables and of the nodes, and a table with the rows of both.
               "fromMixed", "tablesOf", "nodesOf"]
 
@@ -145,6 +159,8 @@ ASSEMBLING = {
     "Compiler.Facts.PartialRun",
     "Compiler.IR.Mono.Reads",
     "Compiler.Monomorphize.Solver.Monomorphize",
+    # The nodes that stay in the state file are not loaded (SpecState.leftBy), and are when a run has read them (readInto, withAll).
+    "Compiler.Monomorphize.Solver.SpecState",
     "Compiler.Monomorphize.Subst.Monomorphize",
 }
 CLAIMS = re.compile(r"\b(?:Loaded\.(?:everything|only|nodesOnly)|Reads\.(?:everything|onlySpecs)|GivenRows\.Beside)\b")
@@ -231,9 +247,15 @@ KEYED_OTHERWISE = {
     ("Compiler.GenerateMlir.HashedSpine", "rowOf"),
     ("Compiler.MonoOpt.RepresentationChoice", "Facts"),  # what the node itself says
     ("Compiler.MonoOpt.AbiCloning", "PapMatches"),  # those that fit, of candidates that are all loaded
+    # Before the monomorphizer: by module, type variable or lambda of the source, never by specialization.
+    ("Compiler.Pipeline.Bodies", "Program"),  # bodies, by module. Nothing: its bodies cannot be read, and the caller decodes the whole program
+    # Four: Engine.Without and Engine.DecodedBodies, whose tables are by lambda and type variable of the source, and the two that are made for them, the places and the free locals
+    # by the number of a lambda. None there: the lambda's module is decoded, and the solver's own table has the lambda.
+    ("Compiler.Pipeline.Bodies", "solverInput"),
+    ("Compiler.Pipeline.Bodies", "More"),  # classes, by type variable of the modules just decoded. None: the variable has no class
 }
 
-# How many such tables each of these types has. A new field is a new table, to be looked at like any other.
+# How many such tables each of these types has, and how many such places a function of NARROW_IMPORTS's modules has. A new one is a new table, to be looked at like any other.
 KEYED_FIELDS = {
     ("Compiler.GenerateMlir.Context", "TypeRegistry"): 4,
     ("Compiler.GenerateMlir.HashedSpine", "Row"): 1,
@@ -250,6 +272,9 @@ KEYED_FIELDS = {
     ("Compiler.MonoOpt.Instances", "Sorted"): 1,
     ("Compiler.MonoOpt.Instances", "FpCtx"): 1,
     ("Compiler.MonoOpt.MemberArity", "ParamCounts"): 1,
+    ("Compiler.Pipeline.Bodies", "Program"): 1,
+    ("Compiler.Pipeline.Bodies", "More"): 1,
+    ("Compiler.Pipeline.Bodies", "solverInput"): 4,
 }
 
 # Rows that are no record but a type with several constructors. One of them could stand for "not loaded"; none of these does.
@@ -275,6 +300,17 @@ GRAPH_HELPERS = {
     "Compiler.Monomorphize.RepresentationMeets",  # RepresentationChoice: what is known of the types of the program
     "Compiler.Monomorphize.Shuffle",  # Lambdas: the order of the test setting permutePicks
     "Compiler.Monomorphize.Solver.SpecState",  # KeptOutput: when the state of an earlier build may be used
+}
+
+# A module that works on a part of the program and needs a few names of a module that has the graph or a whole-program step. It may use these names of it
+# and no others, and is no whole-program module: all other rules hold for it.
+NARROW_IMPORTS = {
+    # It runs the passes before the monomorphizer on the modules that are decoded, and gives the solver what it has of the others. There are no
+    # specializations yet.
+    "Compiler.Pipeline.Bodies": {
+        "Compiler.Pipeline.Steps": {"PreMono", "PreMonoWithout", "Known", "knownOf", "preMonoMore", "preMonoWithout"},
+        "Compiler.Monomorphize.Solver.Engine": {"Without", "DecodedBodies"},
+    },
 }
 
 # Passes that say themselves that the program has no such thing. Who reads rows from a file must not: a row that the file lacks is
@@ -503,7 +539,7 @@ def askers(codes):
         asks |= more
 
 
-STORED, STORED_ROWS = ("Compiler.Facts.Parts", "Compiler.Facts.Readers"), "Compiler.Facts.Rows"
+STORED, STORED_ROWS = ("Compiler.Facts.Parts", "Compiler.Facts.Places", "Compiler.Facts.UnitFile", "Compiler.Facts.IndexFile"), "Compiler.Facts.Rows"
 BUILD_ONLY = re.compile(r"\b(SpecId|LambdaId|MVarId|SrcLambdaId|Region|MonoType|MonoExpr|MonoNode|MonoGraph)\b|->")
 NUMBERED = re.compile(r"\bint\s+\(?\s*(?:\w+\.)*(\w*[sS]pecId|\w*[uU]id|callee|member|lambdaId|topLevelSpec|spec|target|region)\b(?!\.)|\blst int (?:\w+\.)*(?:calls|refs|members|specs)\b")
 
@@ -527,7 +563,7 @@ def stored_errors(sources, codes):
 
 
 def check(sources, whole=WHOLE_PROGRAM, open_=NOT_CONVERTED, keyed=KEYED_OTHERWISE):
-    errors, used, keyed_used, rows_used, choices_used, started = [], set(), set(), set(), set(), set()
+    errors, used, keyed_used, rows_used, choices_used, started, narrow_used = [], set(), set(), set(), set(), set(), set()
     codes = {module: strip(raw) for module, raw in sources.items()}
     helpers = {
         m for m, c in codes.items()
@@ -552,6 +588,12 @@ def check(sources, whole=WHOLE_PROGRAM, open_=NOT_CONVERTED, keyed=KEYED_OTHERWI
         if imported and imported[1].strip() != "as Reads":
             fail(code[:imported.start()].count("\n"), "import it `as Reads`, with nothing exposed: this script looks for the qualified names")
 
+        # 7
+        if module not in MAKES_REGISTRY and not module.startswith("Compiler.Monomorphize."):
+            for n, line in enumerate(lines):
+                if re.search(r"\breverseMapping\b", line):
+                    fail(n, "ask Compiler.IR.Mono.Registry: reverseMapping has Nothing for a type that is not filed too (MAKES_REGISTRY)")
+
         # 1 and 2
         found = []
         for n, line in enumerate(lines):
@@ -574,6 +616,17 @@ def check(sources, whole=WHOLE_PROGRAM, open_=NOT_CONVERTED, keyed=KEYED_OTHERWI
                 for name in GRAPH.findall(line):
                     found.append((n, f"{name}: a pass that works on one specialization must not see the whole program"))
                 m = re.match(r"import ([\w.]+)", line)
+                if m and m[1] in NARROW_IMPORTS.get(module, {}):
+                    may, name_of = NARROW_IMPORTS[module][m[1]], re.fullmatch(r"import [\w.]+ as (\w+)\s*", line)
+                    if not name_of:
+                        fail(n, f"import {m[1]} `as` one word, with nothing exposed: this script looks for the qualified names")
+                        continue
+                    for k, other in enumerate(lines):
+                        for name in re.findall(rf"(?<![\w.]){name_of[1]}\.(\w+)", other):
+                            narrow_used.add((module, m[1], name))
+                            if name not in may:
+                                fail(k, f"{m[1]}.{name}: NARROW_IMPORTS does not have this name for the module")
+                    continue
                 if m and m[1] in whole:
                     found.append((n, f"{m[1]} is a whole-program step"))
                 if m and m[1] in helpers:
@@ -588,6 +641,8 @@ def check(sources, whole=WHOLE_PROGRAM, open_=NOT_CONVERTED, keyed=KEYED_OTHERWI
                 for m in re.finditer(r"\b(\w+)\.([A-Z]\w*)", text):
                     if (imports(code).get(m[1]), m[2]) in plain and (imports(code).get(m[1]), m[2]) not in keyed:
                         at.append(a + text[:m.start()].count("\n"))
+                if module in NARROW_IMPORTS and (module, name) in keyed and not re.match(r"type\b", lines[a]) and len(at) != KEYED_FIELDS.get((module, name), 0):
+                    fail(a, f"{name} has {len(at)} plain tables, and KEYED_FIELDS has another number")
                 for n in at:
                     if (module, name) in keyed:
                         keyed_used.add((module, name))
@@ -672,7 +727,9 @@ def check(sources, whole=WHOLE_PROGRAM, open_=NOT_CONVERTED, keyed=KEYED_OTHERWI
                     fail(a, f"{name} drops the notes of a result")
 
     errors += [f"{m}: has nothing left that rule 1 or 2 forbids: take it off NOT_CONVERTED" for m in sorted(open_ - used)]
-    errors += [f"{m}: no such module" for m in sorted((whole | BEHIND_SLICE) - set(sources))]
+    errors += [f"{m}: no such module" for m in sorted((whole | BEHIND_SLICE | set(NARROW_IMPORTS)) - set(sources))]
+    errors += [f"{m}: does not use {of}.{d}: take it off NARROW_IMPORTS"
+               for m, rows in sorted(NARROW_IMPORTS.items()) for of, names in sorted(rows.items()) for d in sorted(names) if (m, of, d) not in narrow_used]
     errors += [f"{m} {d}: has no such table: take it off KEYED_OTHERWISE" for m, d in sorted(keyed - keyed_used)]
     errors += [f"{m} {d}: starts no walk: take it off STARTING" for m in sorted(STARTING) for d in sorted(STARTING[m]) if (m, d) not in started]
     errors += [f"{m}.{r} {f}: is no Maybe in a row: take it off ROW_MAYBES" for m, r, f in sorted(ROW_MAYBES - rows_used)]
@@ -682,10 +739,16 @@ def check(sources, whole=WHOLE_PROGRAM, open_=NOT_CONVERTED, keyed=KEYED_OTHERWI
 
 # (what it stands for, module, text in it, what takes its place, a part of the message)
 FAULTS = [
+    ("a type that is not filed taken for a specialization that does not exist", "Compiler.MonoOpt.ListCombinatorsRun", "(Registry.globals registry)", "(Array.map (Maybe.map Tuple.first) registry.reverseMapping)", "MAKES_REGISTRY"),
+    ("the same in the facts", "Compiler.Facts.Load", "Registry.size g.registry", "Array.length g.registry.reverseMapping", "MAKES_REGISTRY"),
     ("a stored SpecId", "Compiler.Facts.Parts", "    { symbol : String\n", "    { symbol : Mono.SpecId\n", "only this build understands"),
     ("a stored closure number", "Compiler.Facts.Parts", "    , slice : String\n", "    , slice : Mono.LambdaId\n", "only this build understands"),
     ("a stored source position", "Compiler.Facts.Parts", "    , unit : String\n", "    , unit : A.Region\n", "only this build understands"),
     ("a stored function", "Compiler.Facts.Parts", "    , hoisted : Int\n", "    , hoisted : () -> Int\n", "only this build understands"),
+    ("a stored SpecId in the form of the index", "Compiler.Facts.IndexFile", "    , members : List Int\n", "    , members : List Mono.SpecId\n", "only this build understands"),
+    ("a stored source position in the form of a part's file", "Compiler.Facts.UnitFile", "    , slice : String\n", "    , slice : A.Region\n", "only this build understands"),
+    ("a stored type in what a row is read as", "Compiler.Facts.Places", "    | Present Stored\n", "    | Present Mono.MonoType\n", "only this build understands"),
+    ("the program of this build in the form of the index", "Compiler.Facts.IndexFile", "\nimport Dict exposing (Dict)\n", "\nimport Compiler.IR.Mono as Mono\nimport Dict exposing (Dict)\n", "imports the program of this build"),
     ("a position in a row", "Compiler.Facts.Rows", "    { split : Bool\n", "    { split : A.Region\n", "only this build understands"),
     ("a SpecId written as a number", "Compiler.Facts.Rows", "a |> specE call.callee |> int call.args", "a |> int call.callee |> int call.args", "a number of this build is written"),
     ("a member written as a number", "Compiler.Facts.Rows", "acc |> memberE ctx lambda.member |> bool", "acc |> int lambda.member |> bool", "a number of this build is written"),
@@ -712,8 +775,8 @@ FAULTS = [
     ("a pass that says which rows of an earlier build were read", "Compiler.MonoOpt.KnownCtorRun", "GivenRows.tableOf (Reads.loadedOf graph)",
      "GivenRows.tableOf (always (Reads.loadedOf graph) (GivenRows.Beside mixed))", "ASSEMBLING"),
     ("a pass that looks at what a step before it missed", "Compiler.MonoOpt.KnownCtorCase", "\nrewriteNode :", "\npeek graph =\n    Reads.missedOf graph\n\n\nrewriteNode :", "SETTLES"),
-    ("a crash in a module that is not listed for it", "Compiler.MonoOpt.MemberArityRun", "    MemberArity.arities\n        { closures = GivenRows.membersTable rows graph \"closures\" (\\() -> closures)\n",
-     "    Reads.everythingLoaded (Reads.noted Reads.noNotes MemberArity.arities)\n        { closures = GivenRows.membersTable rows graph \"closures\" (\\() -> closures)\n", "CRASHING"),
+    ("a crash in a module that is not listed for it", "Compiler.MonoOpt.MemberArityRun", "        MemberArity.arities\n    )\n",
+     "        Reads.everythingLoaded (Reads.noted Reads.noNotes MemberArity.arities)\n    )\n", "CRASHING"),
     ("a plain table of members", "Compiler.MonoOpt.MemberArity", "    { closures : Reads.MemberTable ParamCounts\n", "    { closures : Dict Int ParamCounts\n", "plain table"),
     ("a callee that is not loaded taken for one with no node", "Compiler.MonoOpt.CallStaging",
      "                Reads.Absent ->\n                    Reads.Known Mono.StageCurried\n\n                Reads.NotLoaded miss ->\n                    Reads.NotLoaded miss",
@@ -787,6 +850,16 @@ FAULTS = [
      "import Hash\n\n\npeek t =\n    Reads.onlyAsked \"\" t\n", "GUARD_ONLY"),
     ("a plain table in code generation", "Compiler.GenerateMlir.Expr", "\nlambdaSymbolOf : Ctx.Context",
      "\npeek : Dict.Dict Mono.SpecId Int -> Int\npeek _ =\n    0\n\n\nlambdaSymbolOf : Ctx.Context", "plain table"),
+    ("the graph in the module that decodes bodies", "Compiler.Pipeline.Bodies", "\nafterIn : After ->", "\npeek : Mono.MonoGraph -> Int\npeek _ =\n    0\n\n\nafterIn : After ->", "MonoGraph"),
+    ("the registry there", "Compiler.Pipeline.Bodies", "\nafterIn : After ->", "\npeek : Mono.SpecializationRegistry -> Int\npeek _ =\n    0\n\n\nafterIn : After ->", "SpecializationRegistry"),
+    ("another name of Steps there", "Compiler.Pipeline.Bodies", "\nafterIn : After ->", "\npeek =\n    Steps.monomorphize\n\n\nafterIn : After ->", "NARROW_IMPORTS"),
+    ("another name of the solver's engine there", "Compiler.Pipeline.Bodies", "\nafterIn : After ->", "\npeek =\n    Engine.slotOf\n\n\nafterIn : After ->", "NARROW_IMPORTS"),
+    ("a name of Steps without its module there", "Compiler.Pipeline.Bodies", "import Compiler.Pipeline.Steps as Steps\n", "import Compiler.Pipeline.Steps as Steps exposing (PreMono)\n", "nothing exposed"),
+    ("a whole-program function there", "Compiler.Pipeline.Bodies", "\nafterIn : After ->", "\npeek =\n    Reads.everything 0\n\n\nafterIn : After ->", "whole-program steps"),
+    ("another whole-program module there", "Compiler.Pipeline.Bodies", "import Dict exposing (Dict)\n", "import Dict exposing (Dict)\nimport Compiler.MonoOpt.InlineRun as InlineRun\n", "whole-program step"),
+    ("one more table in what the solver gets there", "Compiler.Pipeline.Bodies", "        keys : Dict String String\n", "        more : Dict Int Int\n        more =\n            Dict.empty\n\n        keys : Dict String String\n", "KEYED_FIELDS"),
+    ("one more table in the program there", "Compiler.Pipeline.Bodies", "    , whole : TOpt.GlobalGraph SharedType.Var\n    , outside : AssignMVarIds.Outside SharedType.Var\n    , bodies :", "    , whole : TOpt.GlobalGraph SharedType.Var\n    , known : Dict Int Int\n    , outside : AssignMVarIds.Outside SharedType.Var\n    , bodies :", "KEYED_FIELDS"),
+    ("a plain table elsewhere there", "Compiler.Pipeline.Bodies", "\nafterIn : After ->", "\npeek : Dict Int Int\npeek =\n    Dict.empty\n\n\nafterIn : After ->", "plain table"),
     ("an open table type", READS, "\n    , SpecTable, ofSpec", "\n    , SpecTable(..), ofSpec", "exposed"),
 ]
 

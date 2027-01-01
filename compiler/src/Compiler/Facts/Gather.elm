@@ -29,6 +29,7 @@ import Compiler.GenerateMlir.Units as Units
 import Compiler.GenerateMlir.UnitsRun as UnitsRun
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Reads as Reads
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.MonoOpt.AbiCloning as AbiCloning
@@ -362,10 +363,10 @@ and runs after `inlined`.
 
 A part names what the bodies in it mention, also those that were copied into the copied ones in an earlier build. `copies` has these for a specialization that
 is not the build's own, `nodeOf` the node of the monomorphizer for any specialization, and `isOwn` says which are the build's own. Returns the specializations
-whose copies are not known with the rest: for these `copies` returns `Nothing`.
+whose copies are not known with the rest: for these `copies` returns `Nothing`. An error of `nodeOf`, which reads nodes from the state file, is the result.
 
 -}
-withCopied : { copies : Mono.SpecId -> Maybe (List Mono.SpecId), nodeOf : Mono.SpecId -> Maybe Mono.MonoNode, isOwn : Mono.SpecId -> Bool } -> Gathered -> ( List Mono.SpecId, Gathered )
+withCopied : { copies : Mono.SpecId -> Maybe (List Mono.SpecId), nodeOf : Mono.SpecId -> Result String (Maybe Mono.MonoNode), isOwn : Mono.SpecId -> Bool } -> Gathered -> Result String ( List Mono.SpecId, Gathered )
 withCopied { copies, nodeOf, isOwn } gathered =
     let
         ctx : Codec.Ctx
@@ -420,14 +421,15 @@ withCopied { copies, nodeOf, isOwn } gathered =
                 _ ->
                     False
 
-        ( mentions, tables ) =
-            Set.foldl
-                (\specId ( acc, t ) ->
-                    if hasMentions specId || specId >= Array.length acc then
-                        ( acc, t )
+        addMentions : Mono.SpecId -> ( Array (Maybe Mentions), Codec.Tables ) -> Result String ( Array (Maybe Mentions), Codec.Tables )
+        addMentions specId ( acc, t ) =
+            if hasMentions specId || specId >= Array.length acc then
+                Ok ( acc, t )
 
-                    else
-                        case nodeOf specId of
+            else
+                Result.map
+                    (\maybeNode ->
+                        case maybeNode of
                             Just node ->
                                 case mentionsOf ctx node t of
                                     ( m, t1 ) ->
@@ -435,17 +437,20 @@ withCopied { copies, nodeOf, isOwn } gathered =
 
                             Nothing ->
                                 ( acc, t )
-                )
-                ( gathered.mentions, gathered.tables )
-                found.seen
+                    )
+                    (nodeOf specId)
     in
-    ( found.unknown
-    , { gathered
-        | mentions = mentions
-        , tables = tables
-        , copies = Dict.union (Dict.filter (\into _ -> isOwn into) gathered.copies) found.added
-      }
-    )
+    Set.foldl (\specId -> Result.andThen (addMentions specId)) (Ok ( gathered.mentions, gathered.tables )) found.seen
+        |> Result.map
+            (\( mentions, tables ) ->
+                ( found.unknown
+                , { gathered
+                    | mentions = mentions
+                    , tables = tables
+                    , copies = Dict.union (Dict.filter (\into _ -> isOwn into) gathered.copies) found.added
+                  }
+                )
+            )
 
 
 {-| Drops the rows of the specializations that are not the build's own. This is for a build that has the nodes of a part of the program: a node that is
@@ -902,8 +907,8 @@ emitted (Mono.MonoGraph g) made gathered =
 
         isTemplate : Mono.SpecId -> Bool
         isTemplate specId =
-            case Array.get specId g.registry.reverseMapping of
-                Just (Just ( global, _ )) ->
+            case Registry.globalAt specId g.registry of
+                Just global ->
                     ListCombinators.ofGlobal global /= Nothing
 
                 _ ->
@@ -919,34 +924,8 @@ emitted (Mono.MonoGraph g) made gathered =
         , stamped = Array.indexedMap (\specId -> Maybe.map (stampsOf (Dict.get specId g.listCallbacks)) >> Maybe.withDefault []) g.nodes
         , closureSymbols = made.symbols
         , plan = made.plan
-        , registry = withDropped gathered.registry g.registry
+        , registry = Registry.withDropped gathered.registry g.registry
     }
-
-
-{-| Returns the second registry, of the final program, with the entries of the first for the specializations that were dropped in between.
-Rows name those too.
--}
-withDropped : Mono.SpecializationRegistry -> Mono.SpecializationRegistry -> Mono.SpecializationRegistry
-withDropped before after =
-    let
-        entry : Int -> Maybe ( Mono.Global, Mono.MonoType ) -> Maybe ( Mono.Global, Mono.MonoType )
-        entry specId now =
-            case now of
-                Just _ ->
-                    now
-
-                Nothing ->
-                    Array.get specId before.reverseMapping |> Maybe.andThen identity
-
-        symbol : Int -> String -> String
-        symbol specId now =
-            if now == "" then
-                Maybe.withDefault "" (Array.get specId before.symbols)
-
-            else
-                now
-    in
-    { after | reverseMapping = Array.indexedMap entry after.reverseMapping, symbols = Array.indexedMap symbol after.symbols }
 
 
 {-| Adds what is known of a unit. Its types become rows with `withLayouts`.

@@ -135,6 +135,64 @@ suite =
             \_ ->
                 answerOf (MemberArity.classify (Reads.membersLoadedOnly "arities" (Set.fromList [ 1, 6 ]) arities) (curried2 (Mono.LSet [ 1, 2, 6, 99 ])))
                     |> Expect.equal (Err [ Reads.OfMember "arities" 2, Reads.OfMember "arities" 99 ])
+        , test "found when asked: every member gets the answer of the table, with and without rows, whatever is loaded" <|
+            \_ ->
+                let
+                    -- Member 8 is a global, 9 is carried by closures, 10 is a constructor of no global, 11 an accessor, and 12 has no row at all.
+                    full : MemberArity.Sources
+                    full =
+                        { closures = Reads.membersFromAll (Reads.everything 0) "closures" (Dict.singleton 9 (Set.fromList [ 1, 3 ]))
+                        , origins =
+                            Reads.membersFromAll (Reads.everything 0)
+                                "origins"
+                                (Dict.fromList [ ( 8, Mono.OriginGlobal home "f" ), ( 9, Mono.OriginGlobal home "f" ), ( 10, Mono.OriginCtor home "C" ), ( 11, Mono.OriginAccessor "x" ) ])
+                        , globals = sources.globals
+                        }
+
+                    loadedOnly : Set Int -> Set Int -> Set ( String, String ) -> MemberArity.Sources
+                    loadedOnly closures origins globals =
+                        { closures = Reads.membersLoadedOnly "closures" closures full.closures
+                        , origins = Reads.membersLoadedOnly "origins" origins full.origins
+                        , globals = Reads.globalsLoadedOnly "globals" globals full.globals
+                        }
+
+                    cases : List MemberArity.Sources
+                    cases =
+                        [ full
+                        , loadedOnly Set.empty Set.empty Set.empty
+                        , loadedOnly (Set.fromList [ 8, 9 ]) Set.empty Set.empty
+                        , loadedOnly (Set.fromList [ 8, 9, 10, 11, 12 ]) (Set.fromList [ 8, 10 ]) Set.empty
+                        , loadedOnly (Set.fromList [ 8, 9, 10, 11, 12 ]) (Set.fromList [ 8, 9, 10, 11, 12 ]) (Set.singleton globalKey)
+                        , { full | closures = Reads.membersExcept "closures" (Set.fromList [ 9, 12 ]) full.closures }
+                        , { full | origins = Reads.membersNoneLoaded "origins" }
+                        ]
+
+                    answers : (MemberArity.Sources -> Reads.MemberTable MemberArity) -> List (List (Result (List Reads.Asked) (Maybe MemberArity)))
+                    answers make =
+                        List.map (\from -> List.map (\member -> answerOf (Reads.ofMember member (make from))) [ 8, 9, 10, 11, 12 ]) cases
+                in
+                answers MemberArity.aritiesWhenAsked
+                    |> Expect.all
+                        [ Expect.equal (answers MemberArity.arities)
+                        , List.take 1
+                            >> Expect.equal
+                                [ [ Ok (Just (Known (Set.singleton 2)))
+                                  , Ok (Just (Known (Set.fromList [ 1, 3 ])))
+                                  , Ok (Just (Unknown "noSpec"))
+                                  , Ok (Just (Known (Set.singleton 1)))
+                                  , Ok Nothing
+                                  ]
+                                ]
+                        ]
+        , test "found when asked: a member that is left out of such a table is not loaded, and the others answer as before" <|
+            \_ ->
+                let
+                    table : Reads.MemberTable MemberArity
+                    table =
+                        Reads.membersExcept "arities" (Set.singleton 8) (MemberArity.aritiesWhenAsked sources)
+                in
+                [ answerOf (Reads.ofMember 8 table), answerOf (Reads.ofMember 12 table), answerOf (Reads.ofMember 8 (Reads.membersLoadedOnly "kept" (Set.singleton 8) (MemberArity.aritiesWhenAsked sources))) ]
+                    |> Expect.equal [ Err [ Reads.OfMember "arities" 8 ], Ok Nothing, Ok (Just (Known (Set.singleton 2))) ]
         ]
 
 

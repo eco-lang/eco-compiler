@@ -769,7 +769,7 @@ unitKeys ((Mono.MonoGraph g) as graph) =
     { graph = graph
     , whole = runWith whole
     , onePartly =
-        [ ( "keys", BySpec (\loaded -> runWith { whole | keys = Reads.loadedOnly loaded whole.keys }) )
+        [ ( "globals", BySpec (\loaded -> runWith { whole | globals = Reads.loadedOnly loaded whole.globals }) )
         , ( "symbols", BySpec (\loaded -> runWith { whole | symbols = Reads.loadedOnly loaded whole.symbols }) )
         , ( "signatures", BySpec (\loaded -> runWith { whole | signatures = Reads.loadedOnly loaded whole.signatures }) )
         , ( "constructors", BySpec (\loaded -> runWith { whole | constructors = Reads.loadedOnly loaded whole.constructors }) )
@@ -784,7 +784,7 @@ unitKeys ((Mono.MonoGraph g) as graph) =
     , partly =
         \loaded ->
             runWith
-                { keys = Reads.loadedOnly (loaded.specs "key") whole.keys
+                { globals = Reads.loadedOnly (loaded.specs "global") whole.globals
                 , symbols = Reads.loadedOnly (loaded.specs "symbol") whole.symbols
                 , signatures = Reads.loadedOnly (loaded.specs "signature") whole.signatures
                 , constructors = Reads.loadedOnly (loaded.specs "constructor") whole.constructors

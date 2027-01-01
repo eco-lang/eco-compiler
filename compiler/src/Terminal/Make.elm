@@ -123,7 +123,6 @@ import Compiler.Elm.Package as Pkg
 import Compiler.GenerateJs.CodeGen as CodeGen
 import Compiler.GenerateJs.Html as Html
 import Compiler.IR.Optimized as Opt
-import Compiler.IR.Typed.ModuleArtifact as TMod
 import Compiler.IR.Typed.Optimized as TOpt
 import Data.NonEmptyList as NE
 import Eco.NativeDriver exposing (Cache(..))
@@ -1437,7 +1436,7 @@ records that one exists. That marker is what survives a graph being written and
 read back, since the typed graph's codec drops `main`.
 
 -}
-graphHasMain : Opt.LocalGraph -> Maybe TMod.TypedModuleArtifact -> Bool
+graphHasMain : Opt.LocalGraph -> Maybe Build.TypedModule -> Bool
 graphHasMain (Opt.LocalGraph maybeMain _ _) maybeTyped =
     case maybeTyped of
         Just typed ->

@@ -31,6 +31,21 @@ FACTS = None
 # and fails when the two are not the same (Compiler/Facts/PartialRun.elm).
 # The value of `names.factsMost`, if it is not the default: 0 takes away the limit on how much of the program a prediction or a partial run may look at.
 FACTS_MOST = None
+# The value of `test.loopCheck`, for the bits of it that change what a warm build reads when, and nothing that it writes (`SpecState.withoutForced`).
+LOOP_CHECK = None
+# With `test.stubCheck` every build compares the stub of each module with its bodies, and how the passes come out when half of the bodies are left out.
+# It reads and writes the state file as any build, and compares what the definitions file of the build before says of each module with the bodies too.
+STUB_CHECK = False
+# What the builds with it compared of what an earlier build had stored, by the names of the `STATE` line, and in how many builds.
+STUB_COUNTS = {}
+STUB_LOCK = threading.Lock()
+# The value of `names.bodiesOnDemand`, or None for the default, which goes by `names.facts`.
+BODIES = None
+# Whether a run in which no build left a function body in its file fails, when some build might have.
+ASK_FOR_LEFT_BODIES = True
+# How many builds left function bodies in the files of the modules, and how many had them all since the settings say so.
+# `wanted` counts the builds whose settings let them leave some.
+BODIES_COUNTS = {"left": 0, "settings": 0, "other": 0, "wanted": 0}
 # The builds of which neither the warm nor the clean one left facts, each with a reason.
 WITHOUT_FACTS = []
 
@@ -42,6 +57,8 @@ PARTIALS = []
 # With "skip", a warm build makes only those parts and takes the rest from the caches. What each such build said: (the case and its step, "skipped" or
 # the reason for which it made everything).
 SKIPS = []
+# How many builds beside the rows of an earlier one found the same said of every custom type in the two indexes, and how many did not (`forms_problem`).
+FORMS = {"same": 0, "other": 0}
 # Over all warm builds that wrote facts: the asks that the lists of the readers cannot name (such a part joins in every build), and the asked types
 # and layouts that no table of the build has.
 PLACELESS = [0, 0]
@@ -72,6 +89,20 @@ REFERENCE_LOCK = threading.Lock()
 
 def default_jobs():
     return max(1, (os.cpu_count() or 2) // 2)
+
+
+def bodies_wanted(config):
+    """Whether a build with the settings `config` may leave function bodies in the files of the modules (`Builder.Generate.leavesBodies`)."""
+    config = config or {}
+    names, test = config.get("names", {}), config.get("test", {})
+    # As `Compiler.Pipeline.Bodies.possibleFor` has it, for the settings that the cases use.
+    if test.get("stubCheck") or test.get("staleCheck") or test.get("shuffleSolver"):
+        return False
+    # Dev mode has `inline.etaExpand` off.
+    if not config.get("inline", {}).get("etaExpand", BUILD_MODE == "optimized"):
+        return False
+    asked = names.get("bodiesOnDemand")
+    return names.get("facts") in ("partial", "skip") if asked is None else asked
 
 
 # --- the work dir -----------------------------------------------------------
@@ -197,6 +228,17 @@ def stat(log, line, key):
     return int(found.group(1)) if found else 0
 
 
+def fell_back(log):
+    """What the line `FELL-BACK from=<step> reason=<text>` of --stats says, or None. A build prints it when it does not use the state file
+    that the last build left, or goes on without it: whatever went wrong is hidden by a right output."""
+    found = re.search(r"^FELL-BACK (.*)$", log, re.M)
+    if found:
+        return found.group(1)
+    # The run that makes only some parts gives up with this word when a node or a type that stayed in the state file cannot be read from it.
+    found = re.search(r"^FACTS .*damaged-state-file.*$", log, re.M)
+    return f"from=late-read {found.group(0)}" if found else None
+
+
 def parse_counters(log):
     """The line `INCREMENTAL-STATS key=value ...` of the log as a dict, numbers as int, or None if there is none.
 
@@ -260,13 +302,29 @@ class Site:
             self.config = {**(config or {}), "names": {**(config or {}).get("names", {}), "facts": FACTS}}
             if FACTS_MOST is not None:
                 self.config["names"]["factsMost"] = FACTS_MOST
+        if BODIES is not None:
+            self.config = {**(self.config or {}), "names": {**(self.config or {}).get("names", {}), "bodiesOnDemand": BODIES}}
+        if LOOP_CHECK:
+            self.config = {**(self.config or {}), "test": {**(self.config or {}).get("test", {}), "loopCheck": LOOP_CHECK}}
+        if STUB_CHECK:
+            self.config = {**(self.config or {}), "test": {**(self.config or {}).get("test", {}), "stubCheck": True}}
         self.state_payload, self.require = state_payload, require
+        # The settings of the case turn the state file off, so a build that leaves one is wrong.
+        self.no_state_file = False
+        # They turn off every cache that `used_caches` looks for, so a build that takes something is wrong.
+        self.no_caches = False
         self.warm_dir = os.path.join(folder, "warm")
         self.kept = os.path.join(folder, "kept")
         self.cleans = {}
         # What each build left for which a stored reference stood in for the clean build, by the state of the sources (`unlike_same_state`).
         self.left = {}
         self.counters = []
+        # A command that the compiler is started under: the words that go before its own.
+        self.under = []
+        # The package that the program's modules are to belong to, or None (`--kernel-package`).
+        self.kernel_package = None
+        # Whether a build may go on without the state file that is there, as when a case has damaged it.
+        self.may_fall_back = False
         os.makedirs(self.warm_dir)
 
     def write(self, where, files):
@@ -289,11 +347,13 @@ class Site:
     def run(self, where, tag, caches):
         """Compiles the main module of `where`, which is src/A.elm unless the case names another."""
         mode = ["--optimize", *(["--debug"] if self.debug else [])] if BUILD_MODE == "optimized" else []
-        cmd = [self.eco, "make", f"src/{self.main}", *mode, "--stats", f"--output={tag}.mlir"]
+        cmd = [*self.under, self.eco, "make", f"src/{self.main}", *mode, "--stats", f"--output={tag}.mlir"]
         if self.config:
             with open(os.path.join(where, "settings.json"), "w", encoding="utf-8") as f:
                 json.dump(self.config, f)
             cmd += ["--config", "settings.json"]
+        if self.kernel_package:
+            cmd += ["--kernel-package", self.kernel_package]
         for name, d in LOCAL_PACKAGES:
             cmd += ["--local-package", f"eco/{name}={ROOT}/{d}"]
         env = dict(os.environ, ECO_INCREMENTAL="1" if caches else "0")
@@ -305,10 +365,35 @@ class Site:
         with open(os.path.join(where, f"{tag}.log"), "w", encoding="utf-8") as f:
             f.write(log)
         out = os.path.join(where, f"{tag}.mlir")
+        wrong = self.wrong_bodies(log, caches)
+        if wrong:
+            return Build(None, wrong)
         if code != 0 or not os.path.exists(out):
             return Build(None, f"exit code {code}\n{log}")
+        if STUB_CHECK:
+            with STUB_LOCK:
+                for key in ("checkedModules", "checkedLambdas", "checkedAfter", "checkedNumbers", "checkedTargets"):
+                    STUB_COUNTS[key] = STUB_COUNTS.get(key, 0) + stat(log, "STATE", key)
+                STUB_COUNTS["builds"] = STUB_COUNTS.get("builds", 0) + (stat(log, "STATE", "checkedModules") > 0)
+        why = fell_back(log)
+        if why and not self.may_fall_back:
+            return Build(None, f"the output may be right, but the build did not use the stored state file to the end: {why}")
         with open(out, "rb") as f:
             return Build(f.read(), log)
+
+    def wrong_bodies(self, log, caches):
+        """What is wrong with the `BODIES` line of a build that is to have every body, or None. It counts the line too. One without `caches` has every body."""
+        # The line can stand behind progress text, which has no end of line.
+        lines = re.findall(r"BODIES (?:all reason=|modules=).*", log)
+        wanted = caches and bodies_wanted(self.config)
+        for line in lines:
+            kind = "settings" if line == "BODIES all reason=settings" else "other" if line.startswith("BODIES all ") else "left"
+            with STUB_LOCK:
+                BODIES_COUNTS[kind] += 1
+                BODIES_COUNTS["wanted"] += bool(wanted)
+            if not wanted and kind != "settings":
+                return f"the settings say that every function body is decoded, and the build says: {line}"
+        return None
 
     def clean(self, files):
         """The build of `files` from nothing, and its state file. Made once for each state of the sources."""
@@ -330,7 +415,8 @@ class Site:
         on. Of `names.facts` only whether facts are kept counts, since the first build of a program makes everything and leaves the same facts with
         every value that keeps them."""
         kept = "kept" if FACTS not in (None, "off") else str(FACTS)
-        return md5(json.dumps([files, self.elm_json, self.case_config, self.debug, self.main, BUILD_MODE, kept], sort_keys=True).encode())
+        settings = [files, self.elm_json, self.case_config, self.debug, self.main, BUILD_MODE, kept, *([self.kernel_package] if self.kernel_package else [])]
+        return md5(json.dumps(settings, sort_keys=True).encode())
 
     def reference(self, files):
         """The stored reference of this state, or None."""
@@ -420,12 +506,15 @@ class Site:
             shutil.rmtree(store)
         return self.step(tag, files, cold=True, fails=fails)
 
-    def step(self, tag, files, expect=None, cold=False, fails=False, parts=None, gives_up=()):
+    def step(self, tag, files, expect=None, cold=False, fails=False, parts=None, gives_up=(), joins_more=(), rounds=None, decodes_for_names=False):
         """Builds `files` on the caches that are there and compares with the clean build. Returns what is wrong.
 
         With `fails` both builds must fail with one message. `parts` is the largest number of parts that may be predicted to change.
-        `gives_up` are the reasons for which the partial run of this case may give up, beside `too-many`."""
+        `gives_up` are the reasons for which the partial run of this case may give up, beside `too-many`, and `joins_more` the parts that may join
+        in it and not in the prediction (`partial_problem`). `rounds` is how many rounds a run on parts takes (`rounds_problem`).
+        With `decodes_for_names` a build that leaves function bodies in the files has to decode some for the names of members (`decodedForNames`)."""
         self.write(self.warm_dir, files)
+        chosen = facts_files.chosen_in(self.warm_dir) if FACTS in ("partial", "skip") and not cold else None
         warm = self.run(self.warm_dir, tag, caches=True)
         ref = self.reference(files)
         left = self.left_in() if ref is not None and not fails and warm.data is not None else None
@@ -445,12 +534,19 @@ class Site:
                 return wrong
         if fails:
             return wrong
+        if chosen:
+            wrong += forms_problem(warm.log, chosen, facts_files.chosen_in(self.warm_dir))
+            wrong += types_problem(warm.log)
         if FACTS in ("predict", "verify", "partial") and not cold:
             wrong += self.prediction_problem(tag, warm.log, parts)
         if FACTS == "partial" and not cold:
-            wrong += self.partial_problem(tag, warm.log, gives_up)
+            wrong += self.partial_problem(tag, warm.log, gives_up, joins_more)
         if FACTS == "skip" and not cold:
             wrong += self.skip_problem(tag, warm.log, gives_up)
+        if FACTS in ("partial", "skip") and not cold:
+            wrong += self.rounds_problem(warm.log, rounds)
+        if decodes_for_names and not cold and bodies_wanted(self.config) and not re.search(r"^STATE .*decodedForNames=[1-9]", warm.log, re.M):
+            wrong.append("no body was decoded for the names of members, and the case is there to show that")
         if FACTS is None and not cold:
             # With the settings as they are without a word of ours, a build may leave work out or not. What it did is counted.
             self.skip_problem(tag, warm.log, gives_up)
@@ -466,7 +562,10 @@ class Site:
                 wrong.append(f"the facts of the build before cannot be used: {last[1]}")
         if not cold:
             self.counters.append(warm.counters)
-            if not warm.used_caches():
+            if self.no_caches:
+                if warm.used_caches():
+                    wrong.append("the build took something from the caches, and the case says that its settings use none")
+            elif not warm.used_caches():
                 wrong.append("the build took nothing from the caches, so it shows nothing")
             if self.require == "expect" and expect:
                 problem = expectation_problem(expect, warm.counters)
@@ -486,7 +585,10 @@ class Site:
             wrong.append(f"the output is not that of a clean build; {first_difference(warm.data, clean.data)}")
         if self.state_payload:
             state = self.state_payload(self.warm_dir)
-            if state is None or clean_state is None:
+            if self.no_state_file:
+                if state is not None or clean_state is not None:
+                    wrong.append("a build left a state file, and the case says that its settings keep none")
+            elif state is None or clean_state is None:
                 wrong.append("a build did not leave exactly one state file")
             elif state != clean_state:
                 wrong.append(f"the state file is not that of a clean build; {first_difference(state, clean_state)}")
@@ -518,11 +620,14 @@ class Site:
             return [f"{said['parts']} parts were predicted to change ({said['why']}), {said['changed']} did, and the case allows {most}"]
         return []
 
-    def partial_problem(self, tag, log, gives_up=()):
+    def partial_problem(self, tag, log, gives_up=(), joins_more=()):
         """What is wrong with the partial run of a warm build. The build itself has compared what the run made with what it made.
 
         A run that gives up shows nothing, and a build that skips work would make everything then. So it is a fault of the case, unless the
-        reason is that the edit reaches more than half of the program (`too-many`) or the case names it."""
+        reason is that the edit reaches more than half of the program (`too-many`) or the case names it.
+
+        A part that joins in the run and not in the prediction from the finished facts was told something in an earlier round that is not so in the
+        finished program. Either a round made a part wrongly and a later one mended it, or the case names the part (`joinsMore`)."""
         if re.search(r"^FACTS written=0", log, re.M) or not re.search(r"^FACTS written=1", log, re.M):
             return []
         refused = re.search(r"^FACTS partial=0 reason=(\S+)", log, re.M)
@@ -543,7 +648,22 @@ class Site:
             return ["the partial run came to its end and was not compared with the build"]
         if said["gaveUp"] not in ("no", "too-many", "nothing-changed") and said["gaveUp"] not in gives_up:
             return [f"the partial run gave up: {said['gaveUp']}"]
+        # The log names at most eight parts.
+        more = [] if said.get("onlyHereParts", "none") == "none" else said["onlyHereParts"].split(",")
+        if said["gaveUp"] == "no" and (int(said.get("onlyHere", "0")) > 8 or any(part not in joins_more for part in more)):
+            return [f"{said['onlyHere']} parts joined that the finished facts do not ask for ({said['onlyHereParts']}): a round before the last made a part otherwise than it is"]
         return []
+
+    def rounds_problem(self, log, rounds):
+        """Whether a run on parts took another number of rounds than the case says (`rounds`). A round that misses something that it has read already
+        ends, and the next one mends it, so neither the output nor the parts show such a fault. Under two of the values of `--loop-check` a round
+        ends for every type that it misses, and then the number says nothing."""
+        if LOOP_CHECK in (8192, 16384):
+            return []
+        said = re.search(r"^FACTS partial=1 gaveUp=no rounds=(\d+)", log, re.M)
+        if rounds is None or not said or int(said[1]) == rounds:
+            return []
+        return [f"the run on parts took {said[1]} rounds, and the case says {rounds}"]
 
     def skip_problem(self, tag, log, gives_up=()):
         """What is wrong with a warm build that may leave out the parts of the program that the edit does not concern (--facts skip).
@@ -581,6 +701,40 @@ class Site:
 
     def remove(self):
         shutil.rmtree(self.folder)
+
+
+def forms_problem(log, before, after):
+    """What is wrong with which meets the partial run compared the forms of, given what the last index and the new one say of the custom types.
+
+    A round compares only the meets that one of its own specializations is a side of. The others were compared by the build that made their rows, and its
+    answer holds only while the same is said of every custom type. So a run that came to its end has the step `forms: others` in its last round exactly when
+    the two indexes do not say the same, and in no other round: the last one compares every meet that is still between two others, and one of which a side has
+    joined was compared with the round's own."""
+    if after is None or not re.search(r"^FACTS partial=1 gaveUp=no ", log, re.M):
+        return []
+    said = []
+    rounds = re.findall(r"^FACTS partialRound=(\d+) .*? missed=(\d+) .* steps=(\S*)", log, re.M)
+    if not rounds or rounds[-1][1] != "0":
+        said.append("the partial run came to its end, and its log has no last round that made its parts")
+    for at, (number, _, steps) in enumerate(rounds, 1):
+        ran, last = "forms:-others:" in "," + steps, at == len(rounds)
+        if ran != (last and before != after):
+            said.append(f"round {number}, {'the last' if last else 'not the last'}, {'compared' if ran else 'did not compare'} the forms of meets between "
+                        f"specializations of other parts, and the indexes {'do not say' if before != after else 'say'} the same of the custom types")
+    FORMS["other" if before != after else "same"] += 1
+    return said
+
+
+def types_problem(log):
+    """A round of the partial run that ended only because it missed types that are in the state file. They are filed within the round, so it costs time and
+    nothing else shows it. Under two of the values of `--loop-check` such a round is what is wanted."""
+    if LOOP_CHECK in (8192, 16384):
+        return []
+    said = []
+    for number, what in re.findall(r"^FACTS partialMissed=(\d+) what=(\S*)", log, re.M):
+        if all(part.startswith("candidates-of-") for part in what.split(";")):
+            said.append(f"a round ended for {number} types that are in the state file: {what[:200]}")
+    return said
 
 
 def store_entries(folder):
@@ -692,4 +846,6 @@ def counters_summary(counters):
             said[reason] = said.get(reason, 0) + 1
         parts.append(f"builds that may leave work out: {len(SKIPS)}, {dict(sorted(said.items()))}"
                      + "".join(f"\n    made everything: {name}: {reason}" for name, reason in SKIPS if reason not in ("skipped", "ended-early"))[:6000])
+    if FORMS["same"] or FORMS["other"]:
+        parts.append(f"partial runs in which the two indexes say the same of every custom type: {FORMS['same']}, and not the same: {FORMS['other']}")
     return f"counters: {len(seen)} of {len(counters)} warm builds; " + "; ".join(parts)

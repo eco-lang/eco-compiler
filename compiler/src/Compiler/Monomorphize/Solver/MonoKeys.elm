@@ -1,6 +1,6 @@
 module Compiler.Monomorphize.Solver.MonoKeys exposing
     ( init, endItem, drainLogs, finish
-    , memberKey, specKey, familyNumberKey, keyTypeHash, monoGlobalName
+    , memberKey, specKey, demandKey, reservedFor, familyNumberKey, keyTypeHash, monoGlobalName
     , KeyTree(..), memberTree, renderTree
     , hasPart, showKey
     )
@@ -47,7 +47,7 @@ them. Source regions are left out. `finish` gives the counts and, on request, a 
 the keys. The walk over the node is the longest section of this file.
 
 @docs init, endItem, drainLogs, finish
-@docs memberKey, specKey, familyNumberKey, keyTypeHash, monoGlobalName
+@docs memberKey, specKey, demandKey, reservedFor, familyNumberKey, keyTypeHash, monoGlobalName
 @docs KeyTree, memberTree, renderTree
 @docs hasPart, showKey
 
@@ -303,7 +303,14 @@ kset : List (MonoKeys -> ( ( Int, Int ), MonoKeys )) -> KAcc -> KAcc
 kset fs ( h, mk ) =
     let
         ( keys, mk1 ) =
-            List.foldl (\f ( ks, m ) -> case f m of ( k, m1 ) -> ( k :: ks, m1 )) ( [], mk ) fs
+            List.foldl
+                (\f ( ks, m ) ->
+                    case f m of
+                        ( k, m1 ) ->
+                            ( k :: ks, m1 )
+                )
+                ( [], mk )
+                fs
     in
     ( List.foldl SH.pairW (SH.wordW (List.length keys) h) (List.sort keys), mk1 )
 
@@ -653,6 +660,44 @@ specKey reg specId mk =
 
                 _ ->
                     ( SH.finishW (SH.intW specId (SH.wordW 995 SH.initW)), fallback mk )
+
+
+{-| Returns the filing key of a demand for `global` at `monoType`: the one that `specKey` makes of a spec
+filed under that type.
+
+It is `Nothing` for a key that could not be made of stable parts alone, or that has a member on a cycle of
+members, whose key depends on where the walk along the cycle began. The state is then returned as it was, so
+that nothing of such a key is kept.
+
+-}
+demandKey : Mono.SpecializationRegistry -> Mono.Global -> Mono.MonoType -> MonoKeys -> ( Maybe ( Int, Int ), MonoKeys )
+demandKey reg global monoType mk =
+    let
+        ( key, mk1 ) =
+            start 40 mk |> monoGlobalW global |> kthen (keyTypeHash reg (Mono.specKeyType monoType)) |> kfinish
+    in
+    if mk1.census.fallbacks > mk.census.fallbacks || mk1.census.memberCycles > mk.census.memberCycles then
+        ( Nothing, mk )
+
+    else
+        ( Just key, mk1 )
+
+
+{-| Finds the spec of the state file that a demand for `global` at `monoType` means: the one whose
+filing key is that of the demand (`demandKey`, `Engine.Reserved`). The members and families interned so far
+are taken from the logs first (`drainLogs`). A demand without a key names no spec of the file.
+-}
+reservedFor : Engine.Reserved
+reservedFor global monoType s0 =
+    let
+        s : S
+        s =
+            drainLogs s0
+
+        ( key, mk ) =
+            demandKey s.registry global monoType s.monoKeys
+    in
+    ( Maybe.andThen (\k -> Dict.get k s.indexed.keys) key, { s | monoKeys = mk } )
 
 
 {-| Returns the state with `h` kept as the filing key of `specId`. If another spec had

@@ -379,6 +379,7 @@ graph lambdaFacts shapes =
                     ]
             , countByGlobal = Kv.empty
             , lambdaPlaces = Dict.empty
+            , unfiled = Array.empty
             , unitModules = Dict.empty
             , symbols = Array.fromList [ "M_home_$_1", "M_other_$_2", "M_caller_$_3" ]
             }

@@ -1,7 +1,7 @@
 module Compiler.Monomorphize.Solver.PolymorphicRecursion exposing
     ( Var, Vertex, Use, Edge, Cycle, growingCycle, edgesOf
     , Opened, open, standIn, uses, message
-    , Translate, settleAsked, explain
+    , Translate, Answer(..), settleAsked, explain, sameAnswer
     )
 
 {-| Every function is translated once for each type it is used at. An annotated function can be
@@ -68,6 +68,11 @@ order, in a clean build and in one that takes specs from the state file. The def
 can be on a cycle with the global are looked at, and if no type grows they are never asked for
 again.
 
+**In a build that takes specs from the state file** some of them can be without a row in the registry (`Engine.Indexed`). Then
+every definition is translated from its source, also one that has its node: that node can refer to specs without a row, and
+the references of a new translation all have one (`Engine.enqueueSpec`). If a reference has none all the same, or a
+translation fails, the check cannot say whether the specs end (`Unsure`). It never takes that for the end.
+
 When the answer is that the specs are without end, or a watchdog has stopped the loop, the whole
 program is looked at from its roots (`explain`). So the message depends on the program alone.
 
@@ -84,7 +89,7 @@ program is looked at from its roots (`explain`). So the message depends on the p
 
 # Checking a program
 
-@docs Translate, settleAsked, explain
+@docs Translate, Answer, settleAsked, explain, sameAnswer
 
 -}
 
@@ -97,6 +102,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Intern as Intern
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.IR.Typed.Stub as Stub
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Monomorphize.Contribution as Contribution
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (Failure(..), S)
@@ -876,22 +882,44 @@ type alias Translate =
     Mono.Global -> Mono.MonoType -> S -> Result Failure ( Mono.SpecId, S )
 
 
-{-| Decides for each global in `Engine.Growth.asked` whether its specs end. Those that can be on a
-cycle with it, and that it leads to, are decided with it. Returns the failure (`explain`) if they do not end.
+{-| What the check says of the globals that it was asked for.
+
+`Ends` holds the state in which they are settled, with every other global that was looked at on the way: its definition was translated, and each
+reference of the translation was followed as far as it can be on the cycle.
+
+`Endless` holds the failure, without the search for the cycle that is named to the user (`explain`).
+
+`Unsure` is for a run in which specs of the state file have no row in the registry (`Engine.Indexed`), when a definition could
+not be translated or refers to such a spec. Nothing is settled then. Whoever asks files them, and asks again.
+
 -}
-settleAsked : Translate -> S -> Result Failure S
-settleAsked translate s =
+type Answer
+    = Ends S
+    | Endless Failure
+    | Unsure
+
+
+{-| Decides for each global in `Engine.Growth.asked` whether its specs end. Those that can be on a
+cycle with it, and that it leads to, are decided with it.
+-}
+settleAsked : Translate -> S -> Answer
+settleAsked translate s0 =
     let
         growth : Engine.Growth
         growth =
-            s.growth
+            s0.growth
     in
     case growth.asked of
         [] ->
-            Ok s
+            Ends s0
 
         global :: others ->
             let
+                -- The bodies of its module are read, by `circleOf` and by the translations.
+                s : S
+                s =
+                    Engine.withModuleOf global s0
+
                 next : S
                 next =
                     { s | growth = { growth | asked = others } }
@@ -909,13 +937,49 @@ settleAsked translate s =
                     found =
                         visitAll translate (\g -> List.member g circle) (List.filter ((==) global) circle) (startWalk s)
                 in
-                case growingCycle found.uses of
-                    Just cycle ->
-                        Err (explain translate (LimitExceeded (message Nothing cycle)) s)
+                if found.unsure then
+                    Unsure
 
-                    Nothing ->
-                        settleAsked translate
-                            { next | growth = { growth | asked = others, settled = Kv.foldUnordered (\g _ -> Kv.insert g ()) (Kv.insert global () growth.settled) found.visited } }
+                else
+                    case growingCycle found.uses of
+                        Just cycle ->
+                            Endless (LimitExceeded (message Nothing cycle))
+
+                        Nothing ->
+                            settleAsked translate
+                                { next
+                                    | growth =
+                                        { growth
+                                            | asked = others
+                                            , settled = Kv.foldUnordered (\g _ -> Kv.insert g ()) (Kv.insert global () growth.settled) found.visited
+                                            , decided = growth.decided + 1
+                                            , walked = growth.walked + Kv.size found.visited
+                                        }
+                                }
+
+
+{-| Tells whether two answers to one question say the same: the same verdict, and for `Ends` the same globals settled and
+none left to ask for. The texts of two failures are for the caller to compare (`explain`).
+-}
+sameAnswer : Answer -> Answer -> Bool
+sameAnswer a b =
+    let
+        settled : S -> List String
+        settled s =
+            Kv.foldUnordered (\g _ acc -> Registry.prettyGlobal g :: acc) [] s.growth.settled |> List.sort
+    in
+    case ( a, b ) of
+        ( Ends s, Ends t ) ->
+            settled s == settled t && List.isEmpty s.growth.asked && List.isEmpty t.growth.asked
+
+        ( Endless _, Endless _ ) ->
+            True
+
+        ( Unsure, Unsure ) ->
+            True
+
+        _ ->
+            False
 
 
 {-| Returns the failure to report when the loop stopped with `failure`: that of polymorphic recursion
@@ -958,12 +1022,14 @@ scratch s =
 
 
 {-| What the translations with stand-ins found: the uses, the globals visited, and those that the last
-one refers to.
+one refers to. `unsure` is whether one could not be made, or refers to a spec that has no row in the registry, in a run where the state
+file has such specs (`Unsure`). What it refers to is then not in `met`, so the walk can have missed a cycle.
 -}
 type alias Walk =
     { uses : List Use
     , met : List Mono.Global
     , visited : Kv.Kv Mono.Global ()
+    , unsure : Bool
     , s : S
     }
 
@@ -972,7 +1038,7 @@ type alias Walk =
 -}
 startWalk : S -> Walk
 startWalk s =
-    { uses = [], met = [], visited = Kv.empty, s = scratch s }
+    { uses = [], met = [], visited = Kv.empty, unsure = False, s = scratch s }
 
 
 {-| Visits the globals, and those for which `inside` holds of all that they lead to.
@@ -997,7 +1063,7 @@ visitAll translate inside pending walk =
 
 
 {-| Translates a definition with stand-ins and adds the uses that its references make. A translation that
-fails says nothing.
+fails says nothing, unless specs of the state file have no row in the registry: then it can be for that, and the walk is `unsure`.
 -}
 visit : Translate -> Mono.Global -> Walk -> Walk
 visit translate global walk =
@@ -1008,7 +1074,7 @@ visit translate global walk =
         Just opened ->
             case translate global opened.tipe walk.s of
                 Err _ ->
-                    { walk | met = [] }
+                    { walk | met = [], unsure = walk.unsure || Engine.anyNotFiled walk.s }
 
                 Ok ( specId, s1 ) ->
                     let
@@ -1016,14 +1082,36 @@ visit translate global walk =
                         aux =
                             s1.itemAux
 
-                        refs : List ( Mono.Global, Mono.MonoType )
-                        refs =
+                        entries : List Engine.Entry
+                        entries =
                             case Array.get specId s1.nodes of
                                 Just (Just node) ->
-                                    List.filterMap (\ref -> Registry.lookupSpecKey ref s1.registry) (Contribution.refsInOrder node)
+                                    List.map (\ref -> Engine.entryOf ref s1) (Contribution.refsInOrder node)
 
                                 _ ->
                                     []
+
+                        refs : List ( Mono.Global, Mono.MonoType )
+                        refs =
+                            List.filterMap
+                                (\entry ->
+                                    case entry of
+                                        Engine.Filed used demanded ->
+                                            Just ( used, demanded )
+
+                                        _ ->
+                                            Nothing
+                                )
+                                entries
+
+                        isNotFiled : Engine.Entry -> Bool
+                        isNotFiled entry =
+                            case entry of
+                                Engine.NotFiled _ ->
+                                    True
+
+                                _ ->
+                                    False
 
                         usesOf : ( Mono.Global, Mono.MonoType ) -> List Use
                         usesOf ( used, demanded ) =
@@ -1041,6 +1129,7 @@ visit translate global walk =
                     { walk
                         | uses = List.foldl (\ref acc -> usesOf ref ++ acc) walk.uses refs
                         , met = List.map Tuple.first refs
+                        , unsure = walk.unsure || List.any isNotFiled entries
                         , s = { s1 | worklist = [], itemAux = { aux | pendingFailure = Nothing } }
                     }
 
@@ -1071,12 +1160,34 @@ openedOf global s =
                         |> Maybe.andThen (\( _, t ) -> opened t)
 
                 ( TOpt.Link target, _ ) ->
-                    Maybe.andThen ofNode (Engine.nodeOf target s.env)
+                    Maybe.andThen ofSlot (Engine.slotOf target s.env)
+
+                _ ->
+                    Nothing
+
+        ofSlot : Engine.Slot -> Maybe Opened
+        ofSlot slot =
+            case ( slot, global ) of
+                ( Engine.There node, _ ) ->
+                    ofNode node
+
+                ( Engine.NotDecoded (Stub.Body definition), _ ) ->
+                    opened definition.tipe
+
+                ( Engine.NotDecoded (Stub.Group cycle), Mono.Global _ name ) ->
+                    List.filter (\member -> member.name == name) (cycle.values ++ cycle.functions)
+                        |> List.head
+                        |> Maybe.andThen (\member -> opened member.tipe)
 
                 _ ->
                     Nothing
     in
-    Maybe.andThen ofNode (Engine.nodeOfMono global s.env)
+    case global of
+        Mono.Global home name ->
+            Maybe.andThen ofSlot (Engine.slotOf (TOpt.Global home name) s.env)
+
+        Mono.Accessor _ ->
+            Nothing
 
 
 typeOfDef : TOpt.Def TypeIds.MVarId -> ( String, Can.Type TypeIds.MVarId )

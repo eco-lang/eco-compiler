@@ -776,7 +776,7 @@ type alias RewriteCtx =
     , reportOn : Bool -- `report`: fill the metrics that `Metrics` says it fills
     , kernelFactsDce : Bool
     , preserveSets : Bool
-    , names : Reads.SpecTable ( Mono.Global, Mono.MonoType )
+    , names : Reads.SpecTable Mono.Global
     , notes : Reads.Notes
     , maxInlinesPerFunction : Int
     , maxIterations : Int
@@ -1147,7 +1147,7 @@ recordCopy specId ctx =
 calleeKeyFor : SpecId -> RewriteCtx -> Reads.Read String
 calleeKeyFor specId ctx =
     case Reads.ofSpec specId ctx.names of
-        Reads.Known ( global, _ ) ->
+        Reads.Known global ->
             case globalToQualifiedName global of
                 Just name ->
                     Reads.Known name
@@ -1973,7 +1973,7 @@ the configured names, less the blacklisted ones, resolved against
 startCtx :
     Config.InlineConfig
     -> String
-    -> { summaries : Reads.SpecTable Summary, recursive : Reads.SpecSet, names : Reads.SpecTable ( Mono.Global, Mono.MonoType ) }
+    -> { summaries : Reads.SpecTable Summary, recursive : Reads.SpecSet, names : Reads.SpecTable Mono.Global }
     -> Int
     -> RewriteCtx
 startCtx inlineConfig rootPackage { summaries, recursive, names } nextLambdaIndex =
@@ -2006,7 +2006,7 @@ startCtx inlineConfig rootPackage { summaries, recursive, names } nextLambdaInde
 
                         Reads.Absent ->
                             case Reads.ofSpec specId names of
-                                Reads.Known ( global, _ ) ->
+                                Reads.Known global ->
                                     admit found (\list -> isWhitelisted list global)
 
                                 Reads.Absent ->
@@ -4613,10 +4613,10 @@ tryInlineCall callRegion ctx specId args resultType =
 
                 else if numArgs < numParams then
                     case Reads.ofSpec specId ctx.names of
-                        Reads.Known ( Mono.Global home _, _ ) ->
+                        Reads.Known (Mono.Global home _) ->
                             inlinePartially home specId params body calleeMember args resultType ctx
 
-                        Reads.Known ( Mono.Accessor _, _ ) ->
+                        Reads.Known (Mono.Accessor _) ->
                             inlinePartially noHome specId params body calleeMember args resultType ctx
 
                         Reads.Absent ->

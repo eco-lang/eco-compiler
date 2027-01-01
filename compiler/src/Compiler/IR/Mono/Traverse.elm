@@ -3,7 +3,7 @@ module Compiler.IR.Mono.Traverse exposing
     , foldExpr, foldExprAccFirst
     , mapExprTypes, mapNodeTypes, mapNodeTypesMaybe, anyNodeType
     , childrenOf
-    , collectSpecEdges, specEdgesOfNode
+    , collectSpecEdges, specEdgesOfNode, specEdgesOfExpr
     , pathRoot
     )
 
@@ -73,7 +73,7 @@ The SpecIds in a `CallInfo` make no edge.
 
 # Spec reference edges
 
-@docs collectSpecEdges, specEdgesOfNode
+@docs collectSpecEdges, specEdgesOfNode, specEdgesOfExpr
 
 
 # Paths

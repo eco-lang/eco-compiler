@@ -10,6 +10,8 @@ module Compiler.IR.Typed.Optimized exposing
     , globalGraphEncoder, globalGraphDecoder, localGraphEncoder, localGraphDecoder
     , globalGraphDecoderWith, localGraphDecoderWith
     , typedGraphFormatVersion, formatVersionDecoder
+    , Deferred, deferList, nodeEncoderD, nodeDecoderS, globalEncoderS
+    , collectStringsFromNode, collectStringsFromGlobal, collectStringsFromFreeVars
     )
 
 {-| Monomorphization, which native and JVM output need, specializes each
@@ -97,6 +99,12 @@ of `elm/core` and no optional name. The scheme roots and the solver variable of 
 @docs globalGraphEncoder, globalGraphDecoder, localGraphEncoder, localGraphDecoder
 @docs globalGraphDecoderWith, localGraphDecoderWith
 @docs typedGraphFormatVersion, formatVersionDecoder
+
+
+# Parts of the encoding, for `Compiler.IR.Typed.ModuleFile`
+
+@docs Deferred, deferList, nodeEncoderD, nodeDecoderS, globalEncoderS
+@docs collectStringsFromNode, collectStringsFromGlobal, collectStringsFromFreeVars
 
 -}
 
@@ -2170,10 +2178,17 @@ change too when typed local optimization makes other code of the same module, so
 that the packages compiled before are compiled again. The type
 environment that a file holds after a graph (`Compiler.IR.Typed.TypeEnv`) has no
 version of its own, so a change to its layout counts too.
+
+Version 13 has the layout of version 12. Before it, a definition that takes more
+arguments than its annotation shows, because the annotation's result is an alias of a
+function type, had a wrong result type (`Compiler.LocalOpt.Typed.Expression.peelFunctionType`). Since version 14 the file of a
+module has a stub at its front (`Compiler.IR.Typed.ModuleFile`); the encodings here stay
+as they were.
+
 -}
 typedGraphFormatVersion : Int
 typedGraphFormatVersion =
-    12
+    14
 
 
 {-| A decoder that reads the format-version byte and fails unless it is

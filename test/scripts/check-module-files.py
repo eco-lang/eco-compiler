@@ -216,6 +216,8 @@ class Project:
         self.count += 1
         with open(os.path.join(self.folder, f"log{self.count}"), "w", encoding="utf-8") as f:
             f.write(log)
+        if common.fell_back(log) and not native:
+            return None, log + "\nit did not use the stored state file to the end: " + common.fell_back(log)
         if native:
             return log
         if not paths:

@@ -38,6 +38,7 @@ even there.
 
 -}
 
+import Array
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Kernel.Visibility as Visibility
 import Compiler.IR.Mono as Mono
@@ -61,7 +62,7 @@ check ((Mono.MonoGraph g) as graph) =
             List.filterMap
                 (\port_ ->
                     rejection g.ctorShapes port_.payloadType
-                        |> Maybe.map (message ("the port " ++ portName g.registry port_) port_.payloadType)
+                        |> Maybe.map (\reason -> message ("the port " ++ portName g.registry port_) port_.payloadType reason)
                 )
                 g.ports
 
@@ -97,10 +98,10 @@ specialization has that key, the result is the bare name.
 -}
 portName : Mono.SpecializationRegistry -> Mono.PortRegistration -> String
 portName registry port_ =
-    Registry.foldlLive
-        (\_ global _ found ->
-            case ( found, global ) of
-                ( Nothing, Mono.Global (ModuleName.Canonical _ moduleName) _ ) ->
+    Array.foldl
+        (\entry found ->
+            case ( found, entry ) of
+                ( Nothing, Just ((Mono.Global (ModuleName.Canonical _ moduleName) _) as global) ) ->
                     if Mono.toComparableGlobal global == port_.key then
                         Just (moduleName ++ "." ++ port_.name)
 
@@ -111,7 +112,7 @@ portName registry port_ =
                     found
         )
         Nothing
-        registry
+        (Registry.globals registry)
         |> Maybe.withDefault port_.name
 
 

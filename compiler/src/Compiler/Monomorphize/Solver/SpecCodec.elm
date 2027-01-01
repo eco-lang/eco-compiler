@@ -2,12 +2,12 @@ module Compiler.Monomorphize.Solver.SpecCodec exposing
     ( Row(..), Ctx, Tables, emptyTables, tablesOf, badRow
     , addRow, addString, filingRow, memberRows
     , Item, encodeItem
-    , Val(..), importRow, importRowsFor, isOpenRow, plainRow
+    , Val(..), importRow, importRowWith, importRowsFor, importRowsWith, isOpenRow, plainRow
     , Env, Decoded, decodeItem
     , Acc, encodeWith, typeE, memberE, specE, lambdaE, nodeE, exprE, paramE, containerE, stampE, homeE, str, int, bool, lst, may
     , typeD, memberD, specD, lambdaD, nodeD, exprD, paramD, containerD, stampD, homeD, strD, intD, boolD, mayD
     , rowEncoder, rowDecoder, u, listE, listD, tok, stringE, stringD, wideE, wideD
-    , globalIn, isMember, memberHashOf
+    , globalIn, namesIn, globalNamed, isMember, memberHashOf
     )
 
 {-| Lets a build take a specialized node from the state file of an earlier build
@@ -62,7 +62,11 @@ layout needs a new `SpecState.formatVersion`.
 
 # Reading rows and items
 
-@docs Val, importRow, importRowsFor, isOpenRow, plainRow
+The decoders of this module are in the style of `Bytes.Decode`. The modules of `Compiler.Facts` read their files with them. The state file and
+the definitions file are read with the decoders of the same names in `Compiler.Monomorphize.Solver.SpecDecode`, which are faster and read the
+same bytes to the same values. Whoever changes a decoder here changes the one there. When no module reads with the decoders here, they go.
+
+@docs Val, importRow, importRowWith, importRowsFor, importRowsWith, isOpenRow, plainRow
 @docs Env, Decoded, decodeItem
 
 
@@ -81,7 +85,7 @@ For a module that stores something else than a node in the same form (`Compiler.
 
 # What a row names
 
-@docs globalIn, isMember, memberHashOf
+@docs globalIn, namesIn, globalNamed, isMember, memberHashOf
 
 -}
 
@@ -1578,15 +1582,23 @@ program no longer has is not noticed here.
 
 -}
 importRow : Dict String Int -> Array String -> Array Val -> Row -> S -> ( Val, S )
-importRow rawOf strings vals ((Row tag nums _ kids) as r) s =
+importRow rawOf strings vals =
+    importRowWith rawOf strings (\i -> Array.get i vals)
+
+
+{-| Does what `importRow` does, given by a function what the rows before the row are. The function
+must know every row that the row names.
+-}
+importRowWith : Dict String Int -> Array String -> (Int -> Maybe Val) -> Row -> S -> ( Val, S )
+importRowWith rawOf strings vals ((Row tag nums _ kids) as r) s =
     let
         isOpen : Int -> Bool
         isOpen i =
-            Array.get i vals == Just VOpen
+            vals i == Just VOpen
 
         isBad : Int -> Bool
         isBad i =
-            Array.get i vals == Just VBad
+            vals i == Just VBad
     in
     if List.any isBad kids then
         ( VBad, s )
@@ -1598,7 +1610,7 @@ importRow rawOf strings vals ((Row tag nums _ kids) as r) s =
         ( VOpen, s )
 
     else
-        importClosed rawOf strings (\i -> Array.get i vals) r s
+        importClosed rawOf strings vals r s
 
 
 {-| Returns what the rows `wanted` are in one item, given all the rows of the
@@ -1607,7 +1619,15 @@ with the classes they had when the item was written. Within the call, one number
 stands for one variable.
 -}
 importRowsFor : Dict String Int -> Array String -> Array Row -> Array Val -> List Int -> S -> ( List Val, S )
-importRowsFor rawOf strings rows vals wanted s0 =
+importRowsFor rawOf strings rows vals =
+    importRowsWith rawOf strings rows (\i -> Array.get i vals)
+
+
+{-| Does what `importRowsFor` does, given by a function what `importRow` made of the rows. The function
+must know the rows `wanted` and every row that they are made of.
+-}
+importRowsWith : Dict String Int -> Array String -> Array Row -> (Int -> Maybe Val) -> List Int -> S -> ( List Val, S )
+importRowsWith rawOf strings rows vals wanted s0 =
     case List.foldl (openStep rawOf strings rows vals) ( [], { vars = Dict.empty, made = Dict.empty, s = s0 } ) wanted of
         ( acc, o ) ->
             ( List.reverse acc, o.s )
@@ -1625,7 +1645,7 @@ type alias Opening =
 
 {-| Adds what row `i` is in the item to the list, newest first.
 -}
-openStep : Dict String Int -> Array String -> Array Row -> Array Val -> Int -> ( List Val, Opening ) -> ( List Val, Opening )
+openStep : Dict String Int -> Array String -> Array Row -> (Int -> Maybe Val) -> Int -> ( List Val, Opening ) -> ( List Val, Opening )
 openStep rawOf strings rows vals i ( acc, o ) =
     case openRow rawOf strings rows vals i o of
         ( v, o1 ) ->
@@ -1635,9 +1655,9 @@ openStep rawOf strings rows vals i ( acc, o ) =
 {-| Returns what row `i` is in the item, making its type if the row is open and
 not made yet.
 -}
-openRow : Dict String Int -> Array String -> Array Row -> Array Val -> Int -> Opening -> ( Val, Opening )
+openRow : Dict String Int -> Array String -> Array Row -> (Int -> Maybe Val) -> Int -> Opening -> ( Val, Opening )
 openRow rawOf strings rows vals i o =
-    case ( Array.get i vals, Dict.get i o.made ) of
+    case ( vals i, Dict.get i o.made ) of
         ( Just VOpen, Just v ) ->
             ( v, o )
 
@@ -1674,7 +1694,7 @@ openRow rawOf strings rows vals i o =
                                     Just v
 
                                 Nothing ->
-                                    Array.get k vals
+                                    vals k
                     in
                     case importClosed rawOf strings at r o1.s of
                         ( v, s1 ) ->
@@ -1941,22 +1961,44 @@ or that has the source lambda of a member or family row in it, or `Nothing` for 
 row. `strings` has the strings of the row's section.
 -}
 globalIn : Array String -> Row -> Maybe String
-globalIn strings (Row tag _ names _) =
+globalIn strings row =
+    namesIn row
+        |> Maybe.andThen (\( holder, names ) -> globalNamed strings holder names)
+
+
+{-| Returns the strings by which a row names a global, or `Nothing` for a row that names none.
+The `Bool` says that the row names the global by the holder of a source lambda, which is its
+only string then. Otherwise the strings are those of the global itself. `globalNamed` reads them.
+-}
+namesIn : Row -> Maybe ( Bool, List Int )
+namesIn (Row tag _ names _) =
     if tag == 20 || tag == 21 || tag == 22 || tag == 25 then
+        Just ( False, names )
+
+    else if tag == 27 || tag == 30 then
+        Just ( True, List.take 1 names )
+
+    else
+        Nothing
+
+
+{-| Returns the name (`BodyHash.globalName`) of the global that a row names by these strings
+(`namesIn`), or `Nothing` when they are not as a row has them.
+-}
+globalNamed : Array String -> Bool -> List Int -> Maybe String
+globalNamed strings holder names =
+    if holder then
+        List.head names
+            |> Maybe.andThen (\i -> Array.get i strings)
+            |> Maybe.map FreeLocals.holderGlobalName
+
+    else
         case List.filterMap (\i -> Array.get i strings) names of
             [ author, project, moduleName, name ] ->
                 Just (author ++ "/" ++ project ++ "/" ++ moduleName ++ "." ++ name)
 
             _ ->
                 Nothing
-
-    else if tag == 27 || tag == 30 then
-        List.head names
-            |> Maybe.andThen (\i -> Array.get i strings)
-            |> Maybe.map FreeLocals.holderGlobalName
-
-    else
-        Nothing
 
 
 {-| Tells whether a row can be a lambda-set member that has a key: one of the tags 20 to 26.
@@ -2319,10 +2361,50 @@ listD d =
 
 
 {-| Writes a list as its length and its elements.
+
+A list of 64 elements or more is encoded to bytes 64 elements at a time. The encoders of
+a block are then garbage as soon as the block is encoded, where the encoders of a whole
+file would live until the file is encoded. The bytes are the same either way.
+
 -}
 listE : (a -> BE.Encoder) -> List a -> BE.Encoder
 listE f xs =
-    BE.sequence (UE.uintV (List.length xs) :: List.map f xs)
+    BE.sequence (UE.uintV (List.length xs) :: blocks f xs 0 [] [])
+
+
+{-| Returns the encoders of a list's elements, given the encoders of the block being filled, newest first, their
+number, and the blocks that are full, newest first.
+-}
+blocks : (a -> BE.Encoder) -> List a -> Int -> List BE.Encoder -> List BE.Encoder -> List BE.Encoder
+blocks f xs n block done =
+    case xs of
+        [] ->
+            case done of
+                [] ->
+                    List.reverse block
+
+                _ ->
+                    List.reverse
+                        (if n == 0 then
+                            done
+
+                         else
+                            seal block :: done
+                        )
+
+        x :: rest ->
+            if n == 63 then
+                blocks f rest 0 [] (seal (f x :: block) :: done)
+
+            else
+                blocks f rest (n + 1) (f x :: block) done
+
+
+{-| Encodes a block of encoders, newest first, and returns an encoder of its bytes.
+-}
+seal : List BE.Encoder -> BE.Encoder
+seal block =
+    BE.bytes (BE.encode (BE.sequence (List.reverse block)))
 
 
 {-| Writes a string as its length in bytes and its UTF-8 bytes.

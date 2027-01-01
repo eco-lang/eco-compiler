@@ -45,11 +45,14 @@ The check reports:
     left of the definition's type after its parameters, and a stored type
     that holds only the result type;
   - a top-level tail-recursive definition, in a recursive group, whose stored
-    type is not the annotation type checking gave its name.
+    type is not the annotation type checking gave its name;
+  - a `Destruct` whose type is not that of the expression it is around;
+  - a `TailCall` whose type is not what is left of the type of the function it
+    calls after the arguments it passes.
 
 Among what is not checked: global references against their annotations, the
 type of a `Def` or of a function expression against its parameters and body,
-the result type of a call, and the types of `let`, `if`, destructuring and the
+the result type of a call, and the types of `let`, `if` and the
 remaining expressions, which are only walked into. A local variable with no
 entry in the environment, or a kernel with no entry in the kernel type
 environment, passes. Nodes that hold no expression, such as those of ports,
@@ -62,6 +65,7 @@ import Compiler.Core.Name as Name exposing (Name)
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
+import Compiler.IR.Canonical.Alias as Alias
 import Compiler.IR.Source as Src
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.Type.KernelTypes as KernelTypes
@@ -86,7 +90,8 @@ should agree with.
 `exprKind` names what disagreed: `"VarLocal"`, `"TrackedVarLocal"`,
 `"VarKernel"`, `"Inline"` for a case branch held in the decision tree,
 `"Jump target n"` for the jump target numbered `n`, `"VarCycle"`,
-`"TailDef"`, `"TailDef annotation"`, or the kind of literal.
+`"TailDef"`, `"TailDef annotation"`, `"Destruct"`, `"TailCall"`, or the kind of
+literal.
 
 `storedType` is the type on the expression and `expectedType` the type it was
 compared with. `"TailDef"` is the other way round: the definition's stored type
@@ -256,11 +261,12 @@ checkNode env context node =
 {-| Returns the violations in `expr` and the expressions under it, with `env`
 giving the local names in scope.
 
-Five kinds of expression are compared with something: a local variable or a
+Seven kinds of expression are compared with something: a local variable or a
 recursive-group reference with its type in `env`, a kernel reference with the
 kernel type environment, a case's branches with the case's type (through
-`checkDecider` and `checkJumps`), and a literal other than `Int` with its
-fixed type. A tail-recursive definition in a `let` is compared too, by
+`checkDecider` and `checkJumps`), a literal other than `Int` with its
+fixed type, a destructuring with the expression it is around, and a tail call with
+the result of the function in `env`. A tail-recursive definition in a `let` is compared too, by
 `checkDef`. A local variable, group reference or kernel with no entry passes.
 Functions and destructuring add the names they bind to `env` for their
 bodies, and a `let` adds its name for its own body and the body that follows
@@ -345,8 +351,19 @@ checkExpr env context expr =
             checkExpr env context func
                 ++ List.concatMap (checkExpr env context) args
 
-        TOpt.TailCall _ args _ ->
-            List.concatMap (\( _, argExpr ) -> checkExpr env context argExpr) args
+        TOpt.TailCall name args meta ->
+            (case Dict.get name env.locals |> Maybe.andThen (\bound -> resultAfter (List.length args) bound.tipe) of
+                Just resultType ->
+                    if TypeEq.alphaEqStrict meta.tipe resultType then
+                        []
+
+                    else
+                        [ violation context "TailCall" meta.tipe resultType ("Tail call of '" ++ name ++ "' doesn't have the function's result type (strict)") ]
+
+                Nothing ->
+                    []
+            )
+                ++ List.concatMap (\( _, argExpr ) -> checkExpr env context argExpr) args
 
         TOpt.Let _ def body _ ->
             let
@@ -359,7 +376,7 @@ checkExpr env context expr =
             checkDef extendedEnv context def
                 ++ checkExpr extendedEnv context body
 
-        TOpt.Destruct destructor body _ ->
+        TOpt.Destruct destructor body meta ->
             let
                 (TOpt.Destructor destructName path destructMeta) =
                     destructor
@@ -370,7 +387,13 @@ checkExpr env context expr =
                 extendedEnv =
                     { env | locals = Dict.insert destructName { tipe = destructMeta.tipe, general = general } env.locals }
             in
-            checkExpr extendedEnv context body
+            (if TypeEq.alphaEqStrict meta.tipe (TOpt.typeOf body) then
+                []
+
+             else
+                [ violation context "Destruct" meta.tipe (TOpt.typeOf body) ("Destructuring that binds '" ++ destructName ++ "' doesn't have the type of its body (strict)") ]
+            )
+                ++ checkExpr extendedEnv context body
 
         TOpt.If branches else_ _ ->
             let
@@ -461,6 +484,26 @@ checkUse env context kind name tipe =
 
         Nothing ->
             []
+
+
+{-| Returns what is left of a function type after its first `n` arguments, or `Nothing` if it
+has fewer. An alias counts as the type it stands for.
+-}
+resultAfter : Int -> Can.Type Name -> Maybe (Can.Type Name)
+resultAfter n tipe =
+    if n <= 0 then
+        Just tipe
+
+    else
+        case tipe of
+            Can.TLambda _ _ result ->
+                resultAfter (n - 1) result
+
+            Can.TAlias _ _ args aliasType ->
+                resultAfter n (Alias.dealias args aliasType)
+
+            _ ->
+                Nothing
 
 
 {-| Returns the local name that a path starts at.

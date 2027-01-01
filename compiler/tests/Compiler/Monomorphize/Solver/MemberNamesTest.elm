@@ -192,8 +192,9 @@ registryOf imports declared specs =
             { tipe = canInt, tvar = Nothing }
 
         program =
-            { nodes = Data.Map.fromList TOpt.toComparableGlobal [ ( TOpt.Global (modu "B") "go", holding 5 ), ( TOpt.Global (modu "C") "run", holding 6 ) ]
-            , freeLocals = Array.empty
+            { node = \g -> Data.Map.get TOpt.toComparableGlobal g (Data.Map.fromList TOpt.toComparableGlobal [ ( TOpt.Global (modu "B") "go", holding 5 ), ( TOpt.Global (modu "C") "run", holding 6 ) ])
+            , bodies = \_ -> Nothing
+            , freeLocals = Dict.empty
             , annotations = Data.Map.fromList TOpt.toComparableGlobal (List.map (\( name, t ) -> ( TOpt.Global (modu "G") name, Can.Forall Dict.empty t )) declared)
             , typeEnv =
                 (( "G", [] ) :: imports)
@@ -235,8 +236,9 @@ captureName ( p, q ) inLet sig =
                 meta
 
         program =
-            { nodes = Data.Map.singleton TOpt.toComparableGlobal (TOpt.Global (modu "B") "go") (TOpt.Define body EverySet.empty meta)
-            , freeLocals = Array.append (Array.repeat 7 Nothing) (Array.fromList [ Just (List.sort [ p, q ]), Just [] ])
+            { node = \g -> Data.Map.get TOpt.toComparableGlobal g (Data.Map.singleton TOpt.toComparableGlobal (TOpt.Global (modu "B") "go") (TOpt.Define body EverySet.empty meta))
+            , bodies = \_ -> Nothing
+            , freeLocals = Dict.fromList [ ( 7, List.sort [ p, q ] ), ( 8, [] ) ]
             , annotations = Data.Map.empty
             , typeEnv = Data.Map.empty
             }

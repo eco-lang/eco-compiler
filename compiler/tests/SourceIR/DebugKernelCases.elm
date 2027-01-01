@@ -38,6 +38,10 @@ kernel at one type. The cases, by label:
     although the specialization passes a `Float`, which also gave a
     `Debug.toString` passed as a function value a kernel declaration taking
     `i64` while the closure received `Float`s.
+  - "toString as a function value": `apply f x = f x` and `testValue = apply Debug.toString 1.5`, so
+    `Compiler.PreMono.TypedDebugValues` makes a lambda of the kernel. Only these last two have something for
+    that pass to do, and so only they show a module that does not go through it (`Compiler.Pipeline.Bodies`).
+  - "log with its label only, as a function value": `testValue = apply (Debug.log "tag") 42`.
 
 The first three are built with `Compiler.AST.SourceBuilder.makeKernelModule`,
 the others with `makeModuleWithDefs`.
@@ -125,6 +129,22 @@ programs =
                     [ SB.strExpr "n", SB.binopsExpr [ ( SB.varExpr "n", "+" ) ] (SB.intExpr 1) ]
               )
             , ( "testValue", [], SB.callExpr (SB.varExpr "bump") [ SB.floatExpr 5.5 ] )
+            ]
+      )
+    , ( "toString as a function value"
+      , SB.makeModuleWithDefs "Test"
+            [ ( "apply", [ SB.pVar "f", SB.pVar "x" ], SB.callExpr (SB.varExpr "f") [ SB.varExpr "x" ] )
+            , ( "testValue", [], SB.callExpr (SB.varExpr "apply") [ debugKernel "toString", SB.floatExpr 1.5 ] )
+            ]
+      )
+    , ( "log with its label only, as a function value"
+      , SB.makeModuleWithDefs "Test"
+            [ ( "apply", [ SB.pVar "f", SB.pVar "x" ], SB.callExpr (SB.varExpr "f") [ SB.varExpr "x" ] )
+            , ( "testValue"
+              , []
+              , SB.callExpr (SB.varExpr "apply")
+                    [ SB.callExpr (debugKernel "log") [ SB.strExpr "tag" ], SB.intExpr 42 ]
+              )
             ]
       )
     ]

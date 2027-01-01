@@ -8,7 +8,7 @@ the imports. For each program and all its orders there must be one verdict, the 
 have one message, and what a program that compiles prints must be right.
 
 With --warm each order is also built on the caches (`incremental`) that the order before it left, and that build must end as the
-clean one does. So the caches have specializations that were met in another order.
+clean one does, and must not give up the state file (`FELL-BACK`). So the caches have specializations that were met in another order.
 
 usage: check-polymorphic-recursion.py --eco ECO [--orders N] [--warm] [--dev] [--jobs N] [--only TEXT] [--no-run] [--out DIR]
 
@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 sys.dont_write_bytecode = True
 from polymorphic_recursion_programs import PROGRAMS
+from small_edits_common import fell_back
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ELM_JSON = json.dumps({
@@ -83,11 +84,13 @@ def build(folder, files, args, warm):
     mode = [] if args.dev else ["--optimize", "--debug"]
     env = {k: v for k, v in os.environ.items() if k == "ECO_HOME" or not k.startswith("ECO_")}
     try:
-        p = subprocess.run([args.eco, "make", *mode, "--config", "cfg.json", "--output=o.mlir", "src/Main.elm"], cwd=folder, env=env,
+        p = subprocess.run([args.eco, "make", *mode, "--stats", "--config", "cfg.json", "--output=o.mlir", "src/Main.elm"], cwd=folder, env=env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=args.timeout)
     except subprocess.TimeoutExpired:
         return "timeout", ""
     log = p.stdout.decode("utf8", "replace")
+    if fell_back(log):
+        return "a build without the stored state file", fell_back(log)
     if p.returncode == 0:
         return "finite", ""
     m = re.search(r"^-- [A-Z].*", log, re.M | re.S)

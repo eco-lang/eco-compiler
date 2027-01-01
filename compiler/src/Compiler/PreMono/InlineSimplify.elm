@@ -1203,8 +1203,11 @@ rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
     let
         ( nodes1, ctx1 ) =
             Dict.mapAccumL
-                (\key _ node c ->
+                (\key g node c0 ->
                     let
+                        c =
+                            { c0 | state = AssignMVarIds.enter g c0.state }
+
                         cIn =
                             if c.censusOn then
                                 { c

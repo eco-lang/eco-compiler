@@ -20,11 +20,13 @@ import Compiler.Facts.Hashes as Hashes
 import Compiler.Facts.Parts as Parts exposing (Index, Name, Part, Stored)
 import Compiler.Facts.Predict as Predict exposing (Prior, State)
 import Compiler.Facts.Program as Program exposing (Program)
-import Compiler.Facts.Readers exposing (Readers)
+import Compiler.Facts.IndexFile as IndexFile
 import Compiler.GenerateMlir.Slices as Slices
 import Compiler.GenerateMlir.Store exposing (Store)
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.StableNames as StableNames
+import Compiler.Monomorphize.Solver.SpecState as SpecState
 import Compiler.Monomorphize.Solver.StateChanges as StateChanges
 import Data.BitSet as BitSet
 import Dict exposing (Dict)
@@ -55,17 +57,17 @@ timed f =
             )
 
 
-{-| Reads the index and the readers of the last build, before this one writes its own, and compares the state files. `state` and `definitions` are the files that
-the build has read, and `now` the state file that it leaves.
+{-| Reads the index of the last build, before this one writes its own, and compares the state files. `state` and `definitions` are the files that
+the build has read, and `now` the state file that it leaves. `left` are the nodes that the monomorphizer left in the state file, which the graph does not have.
 -}
-before : Store -> String -> { state : Maybe Bytes, definitions : Maybe Bytes, now : Maybe Bytes } -> Mono.MonoGraph -> Task Never Before
+before : Store -> String -> { state : Maybe Bytes, definitions : Maybe Bytes, now : Maybe Bytes, left : SpecState.Left } -> Mono.MonoGraph -> Task Never Before
 before store key files (Mono.MonoGraph g) =
     let
         isOf : String -> Maybe Bytes -> Bool
         isOf hash bytes =
             Maybe.map Slices.hashBytes bytes == Just hash
 
-        read : Task Never (Result String ( ( Index, List Parts.Segment ), Readers ))
+        read : Task Never (Result String ( Index, Program.Program ))
         read =
             Files.readIndex store key
                 |> Task.andThen
@@ -82,12 +84,7 @@ before store key files (Mono.MonoGraph g) =
                                     Task.succeed (Err "other-definitions-file")
 
                                 else
-                                    case segmentsOf index of
-                                        Just segments ->
-                                            Files.readReaders store index |> Task.map (Result.map (Tuple.pair ( index, segments )))
-
-                                        Nothing ->
-                                            Task.succeed (Err "damaged-index")
+                                    Task.succeed (Result.fromMaybe "damaged-index" (Maybe.map (Tuple.pair index) (Program.fromIndex index)))
                     )
 
         changesNow : () -> Result String StateChanges.Changes
@@ -109,8 +106,8 @@ before store key files (Mono.MonoGraph g) =
                     (\entry ( specId, acc ) ->
                         ( specId + 1
                         , case entry of
-                            Just ( global, _ ) ->
-                                if List.member global globals && (Array.get specId g.nodes |> Maybe.andThen identity) /= Nothing then
+                            Just global ->
+                                if List.member global globals && ((Array.get specId g.nodes |> Maybe.andThen identity) /= Nothing || SpecState.isLeft files.left specId) then
                                     ( StableNames.symbolOf g.registry specId, global ) :: acc
 
                                 else
@@ -121,7 +118,7 @@ before store key files (Mono.MonoGraph g) =
                         )
                     )
                     ( 0, [] )
-                    g.registry.reverseMapping
+                    (Registry.globals g.registry)
                     |> Tuple.second
     in
     timed (\() -> read)
@@ -131,9 +128,9 @@ before store key files (Mono.MonoGraph g) =
                     (\() ->
                         Task.succeed
                             (Result.andThen
-                                (\( ( index, segments ), readers ) ->
+                                (\( index, program ) ->
                                     Result.map
-                                        (\changes -> { index = index, segments = segments, program = Program.fromIndex index segments, readers = readers, changes = changes })
+                                        (\changes -> { index = index, program = program, changes = changes })
                                         (changesNow ())
                                 )
                                 found
@@ -226,7 +223,18 @@ rounds config store whole prior index startMs first =
                                                 stopped (Predict.givenUpText (Predict.Untrusted reason)) state
 
                                             Ok added ->
-                                                timed (\() -> Task.succeed (Predict.step config whole added state))
+                                                timed
+                                                    (\() ->
+                                                        let
+                                                            compared : Predict.Compared
+                                                            compared =
+                                                                Predict.compare whole added state
+                                                        in
+                                                        -- The files of parts that did not join, by which the step settles what is said anew of a member of a lambda
+                                                        -- set. One that cannot be read settles nothing.
+                                                        Files.readParts store (rowsOf (Predict.wants compared) prior.index)
+                                                            |> Task.map (\files -> Predict.stepWith config whole added compared (Result.withDefault [] files) state)
+                                                    )
                                                     |> Task.andThen
                                                         (\( outcome, stepMs ) ->
                                                             case outcome of
@@ -268,7 +276,7 @@ freshFrom store index labels =
             List.foldl
                 (\( part, rows ) acc ->
                     if Set.member part.label wanted then
-                        Maybe.map2 (Dict.insert part.label) (Parts.decodeSegment rows) acc
+                        Maybe.map2 (Dict.insert part.label) (IndexFile.decodeSegment rows) acc
 
                     else
                         acc
@@ -289,7 +297,7 @@ freshFrom store index labels =
 -}
 segmentsOf : Index -> Maybe (List Parts.Segment)
 segmentsOf index =
-    List.foldr (\rows acc -> Maybe.map2 (::) (Parts.decodeSegment rows) acc) (Just []) index.rows
+    List.foldr (\rows acc -> Maybe.map2 (::) (IndexFile.decodeSegment rows) acc) (Just []) index.rows
 
 
 rowsOf : List String -> Index -> List Parts.PartRow
@@ -440,7 +448,7 @@ differenceOf label maybeOld maybeNew =
             let
                 kinds : List ( String, Parts.SpecRows -> Maybe Stored )
                 kinds =
-                    [ ( "source", .source ), ( "inline", .inline ), ( "optimize", .optimize ), ( "closures", .closures ), ( "emit", .emit ) ]
+                    [ ( "source", .source ), ( "inline", .inline ), ( "optimize", .optimize ), ( "closures", .closures ), ( "emit", .emit ), ( "adds", .adds ), ( "graph", .graph ), ( "chain", .chain ) ]
 
                 saidIn : Part -> Dict String (List ( String, Name ))
                 saidIn part =
@@ -537,7 +545,7 @@ wrongRows config predicted old new state =
 
                             links : Hashes.Links
                             links =
-                                { stringOf = Hashes.digestIn hashes.strings, rowOf = Hashes.digestIn hashes.rows, nameOf = Hashes.digestIn source.names, closureOf = \i -> Maybe.withDefault "" (Array.get i source.strings) }
+                                { stringOf = Hashes.digestIn hashes.strings, rowOf = Hashes.digestIn hashes.rows, nameOf = \i -> Maybe.withDefault ( 0, 0 ) (source.nameAt i), closureOf = \i -> Maybe.withDefault "" (source.stringAt i) }
                         in
                         List.foldl (\( name, row ) -> Dict.insert name (( part.label, name ) :: Program.saidOfRow links row)) acc (List.map2 Tuple.pair segment.names segment.specs)
                 )

@@ -35,6 +35,8 @@ import subprocess
 import sys
 import time
 
+from small_edits_common import fell_back
+
 # An optimized build keeps caches only when it is asked to (the setting `incremental`), and this gate is about them.
 os.environ["ECO_INCREMENTAL"] = "1"
 
@@ -101,6 +103,9 @@ class Project:
         for kind, rest in re.findall(r"^(CACHE|STATE|SWEEP) (.*)$", r.stdout.decode("utf-8", "replace"), re.M):
             lines[kind] = {k: int(v) for k, v in (p.split("=") for p in rest.split())}
         data = read(out) if r.returncode == 0 and os.path.exists(out) else None
+        if fell_back(r.stdout.decode("utf-8", "replace")):
+            print(f"{tag}: it did not use the stored state file to the end: " + fell_back(r.stdout.decode("utf-8", "replace")), flush=True)
+            data = None
         if data is not None:
             os.remove(out)
         return data, lines

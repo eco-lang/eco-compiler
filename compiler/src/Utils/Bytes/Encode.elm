@@ -129,7 +129,18 @@ uintV n =
         BE.unsignedInt8 n
 
     else if n < 0x4000 then
-        BE.sequence [ BE.unsignedInt8 (0x80 + modBy 128 n), BE.unsignedInt8 (n // 128) ]
+        -- One encoder for the two bytes, low byte first: an encoder per byte is what encoding a file costs.
+        BE.unsignedInt16 Bytes.LE (0x80 + modBy 128 n + (n // 128) * 256)
+
+    else if n < 0x00200000 then
+        BE.sequence
+            [ BE.unsignedInt16 Bytes.LE (0x8080 + modBy 128 n + modBy 128 (n // 128) * 256)
+            , BE.unsignedInt8 (n // 16384)
+            ]
+
+    else if n < 0x10000000 then
+        BE.unsignedInt32 Bytes.LE
+            (0x00808080 + modBy 128 n + modBy 128 (n // 128) * 256 + modBy 128 (n // 16384) * 65536 + (n // 2097152) * 16777216)
 
     else
         BE.sequence (uintVBytes n)

@@ -50,6 +50,7 @@ import Array
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.StableNames as StableNames
 import Dict exposing (Dict)
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp)
@@ -91,8 +92,8 @@ graphRows (Mono.MonoGraph { nodes, registry }) =
                     StableNames.symbolOf registry i
 
                 owner =
-                    case Array.get i registry.reverseMapping |> Maybe.andThen identity of
-                        Just ( g, _ ) ->
+                    case Registry.globalAt i registry of
+                        Just g ->
                             globalName g
 
                         Nothing ->

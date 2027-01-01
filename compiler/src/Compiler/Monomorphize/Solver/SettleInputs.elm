@@ -306,16 +306,26 @@ walkCells path t acc =
             acc
 
 
+slotOfMono : Mono.Global -> S -> Maybe Engine.Slot
+slotOfMono global s =
+    case global of
+        Mono.Global home name ->
+            Engine.slotOf (TOpt.Global home name) s.env
+
+        Mono.Accessor _ ->
+            Nothing
+
+
 {-| Tells whether the rows of a global are constructor rows. Only a constructor with
 a `Ctor` or `Box` node counts, not one with an `Enum` node.
 -}
 isCtorRow : S -> Mono.Global -> Bool
 isCtorRow s key =
-    case Engine.nodeOfMono key s.env of
-        Just (TOpt.Ctor _ _ _) ->
+    case slotOfMono key s of
+        Just (Engine.There (TOpt.Ctor _ _ _)) ->
             True
 
-        Just (TOpt.Box _) ->
+        Just (Engine.There (TOpt.Box _)) ->
             True
 
         _ ->

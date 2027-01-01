@@ -645,7 +645,7 @@ pathRoot path =
 {-| Returns the immediate sub-expressions of `expr`, including a `Case`'s
 `Inline` choices and jump bodies and a `let` definition's body.
 -}
-children : TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId)
+children : TOpt.Expr id -> List (TOpt.Expr id)
 children expr =
     case expr of
         TOpt.List _ items _ ->
@@ -696,7 +696,7 @@ children expr =
 
 {-| Returns the expression a `let` definition binds, or a `TailDef`'s loop body.
 -}
-defChildren : TOpt.Def TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId)
+defChildren : TOpt.Def id -> List (TOpt.Expr id)
 defChildren def =
     case def of
         TOpt.Def _ _ bound _ ->
@@ -708,7 +708,7 @@ defChildren def =
 
 {-| Returns the expressions of every `Inline` choice in `decider`.
 -}
-deciderChildren : TOpt.Decider (TOpt.Choice TypeIds.MVarId) -> List (TOpt.Expr TypeIds.MVarId)
+deciderChildren : TOpt.Decider (TOpt.Choice id) -> List (TOpt.Expr id)
 deciderChildren decider =
     case decider of
         TOpt.Leaf (TOpt.Inline e) ->

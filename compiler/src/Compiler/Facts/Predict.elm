@@ -1,5 +1,6 @@
 module Compiler.Facts.Predict exposing
     ( Prior, State, start, startBefore, again, Added, step, Outcome(..), GivenUp(..), givenUpText
+    , Compared, compare, wants, stepWith
     , Join, join, predicted, size
     )
 
@@ -13,6 +14,7 @@ something that changed. These join, and there is another round, until nothing jo
 A part that never joined asks for nothing that changed, so its facts and its unit are those of the last build.
 
 @docs Prior, State, start, startBefore, again, Added, step, Outcome, GivenUp, givenUpText
+@docs Compared, compare, wants, stepWith
 @docs Join, join, predicted, size
 
 -}
@@ -23,7 +25,9 @@ import Compiler.Facts.Assemble exposing (Whole)
 import Compiler.Facts.Hashes as Hashes
 import Compiler.Facts.Parts as Parts exposing (Index, Name, Part, Stored)
 import Compiler.Facts.Program as Program exposing (Program, Source)
-import Compiler.Facts.Readers exposing (Reader, Readers)
+import Bitwise
+import Bytes exposing (Bytes)
+import Compiler.Facts.IndexFile as IndexFile
 import Compiler.Facts.Rows as Rows
 import Compiler.Facts.Shapes as Shapes
 import Compiler.Facts.Types as Types
@@ -38,14 +42,12 @@ import Dict exposing (Dict)
 import Set exposing (Set)
 
 
-{-| What is known of the last build: its index and readers, the program that the index describes (`Program.fromIndex`), and how the state file of this
-build differs from the one that goes with them. `segments` are the rows that the index has of each part, read.
+{-| What is known of the last build: its index, the program that the index describes (`Program.fromIndex`), and how the state file of this build
+differs from the one that goes with them.
 -}
 type alias Prior =
     { index : Index
-    , segments : List Parts.Segment
     , program : Program
-    , readers : Readers
     , changes : Changes
     }
 
@@ -62,7 +64,7 @@ all rounds.
 -}
 type alias State =
     { program : Program
-    , readers : Array ( String, Reader )
+    , readers : Array ( String, IndexFile.Opened )
     , prior : Prior
     , roots : List Int
     , joined : Dict String Int
@@ -183,7 +185,7 @@ startWith maybeWhole unnamed prior =
 
         partOf : Int -> Maybe String
         partOf id =
-            Maybe.map .part (Program.specAt program id)
+            Program.partAt program id
 
         buckets : Dict String Int
         buckets =
@@ -219,17 +221,17 @@ startWith maybeWhole unnamed prior =
             else
                 List.filterMap
                     (\id ->
-                        Program.specAt program id
+                        Program.unitAt program id
                             |> Maybe.andThen
-                                (\spec ->
-                                    if Set.member ( spec.row.home, spec.row.name ) globals then
-                                        Just ( "unnamed", spec.part )
+                                (\( unit, i ) ->
+                                    if Set.member ( IndexFile.homeAt unit.opened i, IndexFile.globalNameAt unit.opened i ) globals then
+                                        Just ( "unnamed", unit.label )
 
                                     else
                                         Nothing
                                 )
                     )
-                    (List.range 0 (Array.length program.old - 1))
+                    (List.range 0 (Program.countBefore program - 1))
                     ++ List.concatMap (\( symbol, global ) -> ofSpec symbol (Tuple.first (globalKey global)) |> List.map (\( _, part ) -> ( "unnamed", part ))) unnamed
 
         differing : List ( comparable, a ) -> List ( comparable, a ) -> Set comparable
@@ -284,110 +286,56 @@ startWith maybeWhole unnamed prior =
                     )
                     prior.index.parts
 
-        readers : Array ( String, Reader )
+        -- Each part of the last build with its segment of the index, which has what the part asks for.
+        readers : Array ( String, IndexFile.Opened )
         readers =
-            Array.fromList (List.map2 (\part reader -> ( part.label, reader )) prior.index.parts prior.readers.parts)
-
-        texts : Array String
-        texts =
-            Array.fromList prior.readers.origins
+            Array.map (\unit -> ( unit.label, unit.opened )) program.units
 
         ( otherOrigins, otherBlocked ) =
             case maybeWhole of
                 Just whole ->
                     let
-                        blocked : Set Int
-                        blocked =
-                            differing (List.map (\m -> ( m, () )) prior.index.blocked) (List.map (\m -> ( m, () )) whole.blocked)
+                        texts : Array String
+                        texts =
+                            Array.fromList prior.index.origins
+
+                        was : Dict Int String
+                        was =
+                            List.foldl (\( member, origin ) -> Dict.insert member (Maybe.withDefault "" (Array.get origin texts))) Dict.empty prior.index.members
                     in
-                    List.foldl
-                        (\( member, origin ) ( i, a, b ) ->
-                            ( i + 1
-                            , if Maybe.withDefault "" (Array.get origin texts) == Maybe.withDefault "" (Dict.get member whole.origins) then
-                                a
-
-                              else
-                                BitSet.insertGrowing i a
-                            , if Set.member member blocked then
-                                BitSet.insertGrowing i b
-
-                              else
-                                b
-                            )
-                        )
-                        ( 0, BitSet.empty, BitSet.empty )
-                        prior.readers.members
-                        |> (\( _, a, b ) -> ( a, b ))
+                    ( saidOtherwise "" was whole.origins
+                    , differing (List.map (\m -> ( m, () )) prior.index.blocked) (List.map (\m -> ( m, () )) whole.blocked)
+                    )
 
                 Nothing ->
-                    ( BitSet.empty, BitSet.empty )
+                    ( Set.empty, Set.empty )
 
-        positions : Set Name -> List ( Name, Name ) -> BitSet
-        positions names items =
-            if Set.isEmpty names then
-                BitSet.empty
-
-            else
-                List.foldl
-                    (\( name, _ ) ( i, acc ) ->
-                        ( i + 1
-                        , if Set.member name names then
-                            BitSet.insertGrowing i acc
-
-                          else
-                            acc
-                        )
-                    )
-                    ( 0, BitSet.empty )
-                    items
-                    |> Tuple.second
-
-        -- The types of which something else is said now, among those that a part had asked for. One that no table had (`Types.absent`) is the same
-        -- as long as no table has it.
-        saidOtherwise : List ( Name, Name ) -> List ( Name, Name ) -> Set Name
-        saidOtherwise old new =
-            let
-                now : Dict Name Name
-                now =
-                    Dict.fromList (List.filter (\( _, said ) -> said /= Types.absent) new)
-            in
-            List.foldl
-                (\( key, said ) acc ->
-                    case Dict.get key now of
-                        Just other ->
-                            if said == other then
-                                acc
-
-                            else
-                                Set.insert key acc
-
-                        Nothing ->
-                            if said == Types.absent then
-                                acc
-
-                            else
-                                Set.insert key acc
-                )
-                Set.empty
-                old
-
-        types : BitSet
+        -- The custom types of which something else is said now. A type that no table has is the same for as long as no table has it.
+        types : Set Name
         types =
             case maybeWhole of
                 Just whole ->
-                    positions (saidOtherwise prior.readers.types whole.types) prior.readers.types
+                    if prior.index.types == Dict.toList (Dict.fromList whole.types) then
+                        Set.empty
+
+                    else
+                        saidOtherwise Types.absent (Dict.fromList prior.index.types) (Dict.fromList whole.types)
 
                 Nothing ->
-                    BitSet.empty
+                    Set.empty
 
-        layouts : BitSet
+        layouts : Set Name
         layouts =
             case maybeWhole of
                 Just whole ->
-                    positions (saidOtherwise prior.readers.layouts whole.layouts) prior.readers.layouts
+                    if prior.index.layouts == Dict.toList (Dict.fromList whole.layouts) then
+                        Set.empty
+
+                    else
+                        saidOtherwise Types.absent (Dict.fromList prior.index.layouts) (Dict.fromList whole.layouts)
 
                 Nothing ->
-                    BitSet.empty
+                    Set.empty
 
         -- Before the whole program is known, the program starts from where the last build's did.
         roots : List Int
@@ -399,16 +347,16 @@ startWith maybeWhole unnamed prior =
                 Nothing ->
                     List.filterMap (Program.idOf program) prior.index.roots
 
-        -- A part that asked for something that had no place in the lists of the readers cannot be told what changed for it.
+        -- A part that asked for something that has no form to compare cannot be told what changed for it.
         ofLost : List Join
         ofLost =
             List.filterMap
                 (\( label, reader ) ->
-                    if reader.lost > 0 then
-                        Just ( "no-place", label )
+                    if IndexFile.lostOf reader == 0 then
+                        Nothing
 
                     else
-                        Nothing
+                        Just ( "no-place", label )
                 )
                 (Array.toList readers)
 
@@ -418,10 +366,10 @@ startWith maybeWhole unnamed prior =
                 ++ ofGlobals
                 ++ ofHomes
                 ++ ofLost
-                ++ asking "type" .types types readers
-                ++ asking "layout" .layouts layouts readers
-                ++ asking "origin" .members otherOrigins readers
-                ++ asking "blocked" .members otherBlocked readers
+                ++ asking "type" IndexFile.typesOf (\key -> Set.member key types) (Set.isEmpty types) Dict.empty readers
+                ++ asking "layout" IndexFile.layoutsOf (\key -> Set.member key layouts) (Set.isEmpty layouts) Dict.empty readers
+                ++ asking "origin" IndexFile.membersOf (\member -> Set.member member otherOrigins) (Set.isEmpty otherOrigins) Dict.empty readers
+                ++ asking "blocked" IndexFile.membersOf (\member -> Set.member member otherBlocked) (Set.isEmpty otherBlocked) Dict.empty readers
     in
     ( joins
     , { program = program
@@ -465,24 +413,97 @@ globalKey global =
             ( "", name )
 
 
-{-| Returns the parts that ask for one of these positions.
+{-| Returns the keys of which two tables say something else, where a table that does not have a key says `none` of it.
 -}
-asking : String -> (Reader -> List Int) -> BitSet -> Array ( String, Reader ) -> List Join
-asking reason field changed readers =
-    if BitSet.count changed == 0 then
+saidOtherwise : v -> Dict comparable v -> Dict comparable v -> Set comparable
+saidOtherwise none old new =
+    let
+        other : Dict comparable v -> comparable -> v -> Set comparable -> Set comparable
+        other table key said acc =
+            if Maybe.withDefault none (Dict.get key table) == said then
+                acc
+
+            else
+                Set.insert key acc
+    in
+    Dict.foldl (other old) (Dict.foldl (other new) Set.empty old) new
+
+
+{-| Returns the parts that ask for something that changed, among those that have not joined, with `reason`. `read` reads the kind of ask out of what a part
+asks for, and `none` says that nothing of the kind changed, so that nothing is read.
+-}
+asking : String -> (IndexFile.Opened -> List a) -> (a -> Bool) -> Bool -> Dict String Int -> Array ( String, IndexFile.Opened ) -> List Join
+asking reason read changed none joined readers =
+    if none then
         []
 
     else
-        Array.foldl
-            (\( label, reader ) acc ->
-                if List.any (\i -> BitSet.member i changed) (field reader) then
-                    ( reason, label ) :: acc
+        Array.foldl (\reader acc -> askingOne reason read changed joined reader acc) [] readers
 
-                else
-                    acc
-            )
+
+askingOne : String -> (IndexFile.Opened -> List a) -> (a -> Bool) -> Dict String Int -> ( String, IndexFile.Opened ) -> List Join -> List Join
+askingOne reason read changed joined ( label, opened ) acc =
+    if Dict.member label joined || not (List.any changed (read opened)) then
+        acc
+
+    else
+        ( reason, label ) :: acc
+
+
+{-| Returns the parts that ask for one of these specializations, which are numbers of the program, among those that have not joined: with `kind` 1 the
+parts of which a step before the end of inlining asks for one, and with 2 those of which a later one does (`IndexFile.asksFor`). Every part is asked by
+the names of the specializations, whatever part they are in now and were in before.
+-}
+askingFor : String -> Int -> BitSet -> State -> List Join
+askingFor reason kind changed state =
+    case numbersIn changed of
+        [] ->
             []
-            readers
+
+        ids ->
+            let
+                names : Set Name
+                names =
+                    Set.fromList (List.map (Program.nameOf state.program) ids)
+            in
+            Array.foldl
+                (\( label, opened ) acc ->
+                    if not (Dict.member label state.joined) && IndexFile.asksFor kind names opened then
+                        ( reason, label ) :: acc
+
+                    else
+                        acc
+                )
+                []
+                state.readers
+
+
+{-| Returns the numbers in a set, whose words have 32 bits each (`Data.BitSet`).
+-}
+numbersIn : BitSet -> List Int
+numbersIn set =
+    Array.foldl
+        (\word ( base, acc ) ->
+            ( base + 32
+            , if word == 0 then
+                acc
+
+              else
+                List.foldl
+                    (\bit found ->
+                        if Bitwise.and (Bitwise.shiftRightZfBy bit word) 1 /= 0 then
+                            (base + bit) :: found
+
+                        else
+                            found
+                    )
+                    acc
+                    (List.range 0 31)
+            )
+        )
+        ( 0, [] )
+        set.words
+        |> Tuple.second
 
 
 {-| Lets parts join, each once.
@@ -513,19 +534,23 @@ size state =
     let
         own : Int -> Bool
         own id =
-            case Program.specAt state.program id of
-                Just spec ->
-                    Dict.member spec.part state.joined
+            case Program.partAt state.program id of
+                Just part ->
+                    Dict.member part state.joined
 
                 Nothing ->
                     False
 
+        ids : List Name -> Set Int -> Set Int
+        ids names acc =
+            List.foldl (\name -> Maybe.map Set.insert (Program.idOf state.prior.program name) |> Maybe.withDefault identity) acc names
+
         asked : Set Int
         asked =
             Array.foldl
-                (\( label, reader ) acc ->
+                (\( label, opened ) acc ->
                     if Dict.member label state.joined then
-                        List.foldl Set.insert (List.foldl Set.insert acc reader.early) reader.late
+                        ids (IndexFile.earlyOf opened) (ids (IndexFile.lateOf opened) acc)
 
                     else
                         acc
@@ -558,12 +583,14 @@ type alias Added =
 
 
 {-| What changed in the parts of a round, for others: specializations by what asks for them, members by hash, and globals of which a specialization came, went
-or shows global optimization something else, with the shapes of these. `sources` are those whose source changed, or what it says of the lambdas in it. `chained` are those that code generation may decide something else for, and `asked` what these ask for.
+or shows global optimization something else, with the shapes of these. `doubts` are members of which a specialization of the round says something else,
+but only with entries that another specialization can make redundant (`Program.Answered`); they are not among `members`. `sources` are those whose source changed, or what it says of the lambdas in it. `chained` are those that code generation may decide something else for, and `asked` what these ask for.
 -}
 type alias Differences =
     { early : BitSet
     , late : BitSet
     , members : Set Int
+    , doubts : Dict Int (List Rows.Said)
     , globals : Dict String (List (Maybe Shapes.Shape))
     , chained : List Int
     , asked : List Int
@@ -579,6 +606,25 @@ type alias Differences =
 -}
 step : Config.EcoConfig -> Whole -> Added -> State -> Outcome
 step config whole added state =
+    stepWith config whole added (compare whole added state) [] state
+
+
+{-| The program with the new facts of the parts that were waiting in place of the old ones, and how these parts differ from the old ones. `askers` has
+the members of which they say something else only with entries that another specialization can make redundant (`Differences.doubts`), as far as a part
+that did not join asks for them, each with the labels of the parts that ask.
+-}
+type alias Compared =
+    { program : Program
+    , found : Differences
+    , askers : Dict Int (List String)
+    }
+
+
+{-| Puts the new facts of the parts that were waiting in place of the old ones and compares the two. This is the first half of `step`; `stepWith` is the
+second, and between them a caller can read the files that `wants` names.
+-}
+compare : Whole -> Added -> State -> Compared
+compare whole added state =
     let
         program : Program
         program =
@@ -586,7 +632,138 @@ step config whole added state =
 
         found : Differences
         found =
-            differences { old = Dict.fromList state.prior.readers.erased, new = Dict.fromList whole.erased } state program added
+            differences { old = Dict.fromList state.prior.index.erased, new = Dict.fromList whole.erased } state program added
+    in
+    { program = program, found = found, askers = doubted state program found }
+
+
+{-| How many files of parts that did not join are read for one member of a lambda set, and for all members of a round, to see whether a specialization
+of them says of the member what a new or a changed one says too (`wants`). A member that is not settled within these bounds is taken to have changed.
+-}
+witnessFiles : { each : Int, all : Int }
+witnessFiles =
+    { each = 2, all = 12 }
+
+
+{-| The members of which the round's parts say something else only with entries that another specialization can make redundant, and that a part which did
+not join asks for: each with the labels of the parts that ask for it, alone or with a fit.
+-}
+doubted : State -> Program -> Differences -> Dict Int (List String)
+doubted state program found =
+    let
+        open : Dict Int (List Rows.Said)
+        open =
+            Dict.filter (\member _ -> not (Set.member member found.members)) found.doubts
+
+        asks : String -> Int -> Dict Int (List String) -> Dict Int (List String)
+        asks label member asked =
+            if Dict.member member open then
+                Dict.update member (\old -> Just (label :: Maybe.withDefault [] old)) asked
+
+            else
+                asked
+    in
+    if Dict.isEmpty open then
+        Dict.empty
+
+    else
+        Array.foldl
+            (\( label, opened ) acc ->
+                if Set.member label program.replaced then
+                    acc
+
+                else
+                    List.foldl (asks label) acc (IndexFile.membersOf opened ++ List.map Tuple.first (IndexFile.fitsOf opened))
+            )
+            Dict.empty
+            state.readers
+
+
+{-| Returns the labels of the parts that did not join whose files can show that a member of which the round's parts say something else is still what it was
+for the program (`Compared`, `Program.Answered`): parts with a specialization whose row of closures says something of such a member. Those that ask
+for the member themselves come first, since they are read in the next round anyway if the member is not settled. The number of files is bounded
+(`witnessFiles`).
+
+`stepWith` wants the files of these parts as the last build left them, as far as they can be read.
+
+-}
+wants : Compared -> List String
+wants compared =
+    let
+        holders : Dict Int (List String)
+        holders =
+            Program.holdersWith (Set.fromList (Dict.keys compared.askers)) compared.program
+
+        choose : Int -> List String -> ( Set String, List String ) -> ( Set String, List String )
+        choose member askedBy ( chosen, labels ) =
+            let
+                holding : List String
+                holding =
+                    Maybe.withDefault [] (Dict.get member holders)
+
+                ( first, rest ) =
+                    List.partition (\label -> List.member label askedBy) holding
+
+                -- Those that are read for another member count for this one too.
+                ( have, others ) =
+                    List.partition (\label -> Set.member label chosen) (first ++ rest)
+
+                more : List String
+                more =
+                    List.take (min (witnessFiles.each - List.length have) (witnessFiles.all - Set.size chosen)) others
+            in
+            ( List.foldl Set.insert chosen more, List.reverse more ++ labels )
+    in
+    Dict.foldl choose ( Set.empty, [] ) compared.askers |> Tuple.second |> List.reverse
+
+
+{-| Returns the members among the doubts of a comparison that stay in doubt with these files of parts that did not join: those of which no specialization
+that is the same in both programs is known to say what makes the entries of the round's parts redundant. A member that no part which did not join asks for
+is not looked into and stays in doubt, which concerns nobody.
+-}
+unsettled : Compared -> List Part -> Set Int
+unsettled compared witnesses =
+    let
+        said : Dict Int (List Rows.Said)
+        said =
+            Program.saidElsewhere compared.program witnesses (Set.fromList (Dict.keys compared.askers))
+    in
+    Dict.foldl
+        (\member entries acc ->
+            if Set.member member compared.found.members then
+                acc
+
+            else
+                let
+                    has : List Rows.Said
+                    has =
+                        Maybe.withDefault [] (Dict.get member said)
+                in
+                if Dict.member member compared.askers && List.all (\other -> List.any (\one -> Rows.absorbs one other) has) entries then
+                    acc
+
+                else
+                    Set.insert member acc
+        )
+        Set.empty
+        compared.found.doubts
+
+
+{-| Does what `step` does, with the comparison made before (`compare`) and with the files of parts that did not join which `wants` asked for, as far as
+the caller has them. A file of a part that has joined says nothing here.
+-}
+stepWith : Config.EcoConfig -> Whole -> Added -> Compared -> List Part -> State -> Outcome
+stepWith config whole added compared witnesses state =
+    let
+        program : Program
+        program =
+            compared.program
+
+        found : Differences
+        found =
+            case compared.found of
+                differing ->
+                    { differing | members = Set.union differing.members (unsettled compared witnesses) }
 
         roots : List Int
         roots =
@@ -652,26 +829,30 @@ step config whole added state =
             else
                 \_ stored -> stored
 
+        was : Program
+        was =
+            Program.asBefore program
+
         -- A part is concerned itself when what the whole program says of its specializations is not what it was.
         ( ofLive, loopsNow ) =
             List.foldl
                 (\id ( acc, changedLoops ) ->
-                    case Program.specAt program id of
-                        Just spec ->
+                    case ( Program.partAt program id, Program.isFlagged IndexFile.Live program id, Program.isFlagged IndexFile.Loops program id ) of
+                        ( Just part, Just isLive, Just isLooping ) ->
                             let
                                 loops : Bool
                                 loops =
-                                    looping id spec.row.loops
+                                    looping id isLooping
 
                                 before : Bool
                                 before =
-                                    Maybe.withDefault False (Maybe.map (Tuple.second >> .loops) (Array.get id program.old))
+                                    Program.isFlagged IndexFile.Loops was id == Just True
                             in
-                            ( if BitSet.member id reached /= spec.row.live then
-                                ( "live", spec.part ) :: acc
+                            ( if BitSet.member id reached /= isLive then
+                                ( "live", part ) :: acc
 
-                              else if loops /= spec.row.loops then
-                                ( "loops", spec.part ) :: acc
+                              else if loops /= isLooping then
+                                ( "loops", part ) :: acc
 
                               else
                                 acc
@@ -682,7 +863,7 @@ step config whole added state =
                                 changedLoops
                             )
 
-                        Nothing ->
+                        _ ->
                             ( acc, changedLoops )
                 )
                 ( [], BitSet.empty )
@@ -742,7 +923,7 @@ step config whole added state =
             else
                 List.foldl
                     (\( part, rows ) acc ->
-                        List.foldl (\name -> Dict.insert name part.label) acc (Maybe.withDefault [] (Parts.sectionsOf rows |> Maybe.andThen Parts.ownNamesIn))
+                        List.foldl (\name -> Dict.insert name part.label) acc (Maybe.withDefault [] (IndexFile.ownNamesIn rows))
                     )
                     Dict.empty
                     (List.map2 Tuple.pair added.piece.index.parts added.piece.index.rows)
@@ -767,7 +948,11 @@ step config whole added state =
 
         members : Set Int
         members =
-            Set.union found.members (membersOfGlobals otherArity state.prior.readers)
+            Set.union found.members (membersOfGlobals otherArity state.prior.index)
+
+        fits : ( Int, Name ) -> Bool
+        fits =
+            fitting found.globals state.prior.index
 
         -- The globals of which the specializations together show something else of their arity.
         otherArity : Set String
@@ -777,35 +962,15 @@ step config whole added state =
                 globals =
                     Set.fromList (Dict.keys found.globals)
 
-                was : Dict String (Set Int)
-                was =
+                old : Dict String (Set Int)
+                old =
                     Program.showsOf globals state.program
 
                 is : Dict String (Set Int)
                 is =
                     Program.showsOf globals program
             in
-            Set.filter (\global -> Dict.get global was /= Dict.get global is) globals
-
-        memberPositions : BitSet
-        memberPositions =
-            if Set.isEmpty members then
-                BitSet.empty
-
-            else
-                List.foldl
-                    (\( member, _ ) ( i, acc ) ->
-                        ( i + 1
-                        , if Set.member member members then
-                            BitSet.insertGrowing i acc
-
-                          else
-                            acc
-                        )
-                    )
-                    ( 0, BitSet.empty )
-                    state.prior.readers.members
-                    |> Tuple.second
+            Set.filter (\global -> Dict.get global old /= Dict.get global is) globals
 
         decisions : Result String (Dict Int (Maybe Name))
         decisions =
@@ -825,17 +990,17 @@ step config whole added state =
                 ( ofDecided, decidedNow ) =
                     Dict.foldl
                         (\id now ( acc, changed ) ->
-                            ( case Program.specAt program id of
-                                Just spec ->
-                                    if spec.row.decided == now then
+                            ( case Program.partAt program id of
+                                Just part ->
+                                    if Program.decidedAt program id == now then
                                         acc
 
                                     else
-                                        ( "decided", spec.part ) :: acc
+                                        ( "decided", part ) :: acc
 
                                 Nothing ->
                                     acc
-                            , if Maybe.andThen (Tuple.second >> .decided) (Array.get id program.old) == now then
+                            , if Program.decidedAt was id == now then
                                 changed
 
                               else
@@ -852,13 +1017,13 @@ step config whole added state =
                     ++ ofDecided
                     ++ ofLambdas
                     ++ ofBuckets
-                    ++ asking "early" .early found.early state.readers
-                    ++ asking "late" .late found.late state.readers
-                    ++ asking "member" .members memberPositions state.readers
-                    ++ asking "fits" .fits (fitting found.globals state.prior.readers) state.readers
-                    ++ asking "loops-asked" .early loopsNow state.readers
-                    ++ asking "fused-asked" .late fusedNow state.readers
-                    ++ asking "decided-asked" .late decidedNow state.readers
+                    ++ askingFor "early" 1 found.early state
+                    ++ askingFor "late" 2 found.late state
+                    ++ asking "member" IndexFile.membersOf (\member -> Set.member member members) (Set.isEmpty members) state.joined state.readers
+                    ++ asking "fits" IndexFile.fitsOf fits (Dict.isEmpty found.globals) state.joined state.readers
+                    ++ askingFor "loops-asked" 1 loopsNow state
+                    ++ askingFor "fused-asked" 2 fusedNow state
+                    ++ askingFor "decided-asked" 2 decidedNow state
                 )
                 { state | program = program, roots = roots, waiting = [], round = state.round + 1, callsChanged = callsChanged, edgesChanged = edgesChanged, touched = touched, fresh = fresh, members = Set.union members state.members, buckets = counts }
     in
@@ -879,7 +1044,7 @@ step config whole added state =
                 -- Every part that is concerned has joined, so what still differs has no part that could settle it.
                 GiveUp NothingNew state1
 
-            else if config.names.factsMost > 0 && 100 * size state1 > config.names.factsMost * Array.length program.old then
+            else if config.names.factsMost > 0 && 100 * size state1 > config.names.factsMost * Program.countBefore program then
                 GiveUp TooMany state1
 
             else if List.isEmpty state1.waiting then
@@ -937,8 +1102,8 @@ madeForLambdas whole program touched sources state =
                         before : Maybe String
                         before =
                             Program.idOf program (Parts.nameOf symbol)
-                                |> Maybe.andThen (\id -> Array.get id state.program.old)
-                                |> Maybe.andThen (\( part, _ ) -> Array.get part program.parts)
+                                |> Maybe.andThen (Program.unitAt state.program)
+                                |> Maybe.map (Tuple.first >> .label)
 
                         isMade : Bool
                         isMade =
@@ -970,7 +1135,7 @@ madeForLambdas whole program touched sources state =
 
 {-| Returns the members of lambda sets that stand for one of these globals.
 -}
-membersOfGlobals : Set String -> Readers -> Set Int
+membersOfGlobals : Set String -> { a | origins : List String, members : List ( Int, Int ) } -> Set Int
 membersOfGlobals globals readers =
     if Set.isEmpty globals then
         Set.empty
@@ -993,13 +1158,13 @@ membersOfGlobals globals readers =
             readers.members
 
 
-{-| Returns the positions of the types of values that stand for one of these globals and that a call can have which fits one of the given shapes. A shape that is not known
-fits all.
+{-| Tells of a fit that a part asked for, which is a member of a lambda set and the key of a type, whether the member stands for one of these globals and
+the type is one that a call can have which fits one of the given shapes. A shape that is not known fits all.
 -}
-fitting : Dict String (List (Maybe Shapes.Shape)) -> Readers -> BitSet
+fitting : Dict String (List (Maybe Shapes.Shape)) -> { a | origins : List String, members : List ( Int, Int ) } -> ( Int, Name ) -> Bool
 fitting globals readers =
     if Dict.isEmpty globals then
-        BitSet.empty
+        \_ -> False
 
     else
         let
@@ -1012,28 +1177,27 @@ fitting globals readers =
             keys =
                 Array.fromList (List.map keysOf readers.origins)
 
-            origins : Array Int
-            origins =
-                Array.fromList (List.map Tuple.second readers.members)
+            wanted : Dict Int (Set Name)
+            wanted =
+                List.foldl
+                    (\( member, origin ) acc ->
+                        case Array.get origin keys |> Maybe.andThen identity of
+                            Just found ->
+                                Dict.insert member found acc
+
+                            Nothing ->
+                                acc
+                    )
+                    Dict.empty
+                    readers.members
         in
-        List.foldl
-            (\( member, key ) ( i, acc ) ->
-                ( i + 1
-                , case Array.get member origins |> Maybe.andThen (\origin -> Array.get origin keys) |> Maybe.andThen identity of
-                    Just wanted ->
-                        if Set.member key wanted || Set.member Shapes.anyKey wanted || (key == Shapes.anyKey && not (Set.isEmpty wanted)) then
-                            BitSet.insertGrowing i acc
+        \( member, key ) ->
+            case Dict.get member wanted of
+                Just found ->
+                    Set.member key found || Set.member Shapes.anyKey found || (key == Shapes.anyKey && not (Set.isEmpty found))
 
-                        else
-                            acc
-
-                    Nothing ->
-                        acc
-                )
-            )
-            ( 0, BitSet.empty )
-            readers.fits
-            |> Tuple.second
+                Nothing ->
+                    False
 
 
 {-| Returns the number of arguments that a partial application has, given what its member stands for (`Compiler.Facts.Rows.originText`), or 0 for others.
@@ -1172,12 +1336,23 @@ differences erased state program added =
         answering own =
             { closures = ( own.source, own.closures ), graph = ( own.spec.source, own.spec.row.graph ) }
 
+        answered : Program.Answered -> Differences -> Differences
+        answered found acc =
+            { acc
+                | members = List.foldl Set.insert acc.members found.differ
+                , doubts = List.foldl (\( member, entries ) -> Dict.update member (\old -> Just (entries ++ Maybe.withDefault [] old))) acc.doubts found.doubts
+            }
+
         one : Int -> Own -> Differences -> Differences
-        one id own acc =
+        one id own acc0 =
+            let
+                acc : Differences
+                acc =
+                    answered (Program.answeredDifferently program (answering own) Nothing) acc0
+            in
             { acc
                 | early = BitSet.insertGrowing id acc.early
                 , late = BitSet.insertGrowing id acc.late
-                , members = List.foldl Set.insert acc.members (Program.answeredDifferently program (answering own) Nothing)
                 , globals = acc.globals |> seen erased.old own |> seen erased.new own
                 , chained = id :: acc.chained
                 , asked = asksOf own ++ acc.asked
@@ -1201,16 +1376,19 @@ differences erased state program added =
 
         -- An ask says in which part the specialization is.
         two : Int -> Own -> Own -> Differences -> Differences
-        two id a b acc =
+        two id a b acc0 =
+            let
+                acc : Differences
+                acc =
+                    if sameClosures id && sameGraph id then
+                        acc0
+
+                    else
+                        answered (Program.answeredDifferently program (answering a) (Just (answering b))) acc0
+            in
             { acc
                 | early = insertIf (a.spec.part /= b.spec.part || a.offers.source /= b.offers.source || a.offers.inline /= b.offers.inline) id acc.early
                 , late = insertIf (a.spec.part /= b.spec.part || a.offers.optimize /= b.offers.optimize || a.offers.emit /= b.offers.emit) id acc.late
-                , members =
-                    if sameClosures id && sameGraph id then
-                        acc.members
-
-                    else
-                        List.foldl Set.insert acc.members (Program.answeredDifferently program (answering a) (Just (answering b)))
                 , globals =
                     if a.offers.optimize /= b.offers.optimize || a.spec.row.live /= b.spec.row.live then
                         acc.globals |> seen erased.old a |> seen erased.new b
@@ -1272,6 +1450,7 @@ differences erased state program added =
         { early = BitSet.empty
         , late = BitSet.empty
         , members = Set.empty
+        , doubts = Dict.empty
         , globals = Dict.empty
         , chained = []
         , asked = []

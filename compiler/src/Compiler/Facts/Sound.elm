@@ -5,8 +5,9 @@ back.
 
 The steps run from the rows and have to give the same output. That says little of a field that decides nothing in the program at hand, so
 `sameRows` also writes each row again as it was read. The rest of this module is for what no step of such a build reads: the
-hashes, the names that a part asks others for, and the lists that both the index and a part have. All of it is worked out again from the
-other things in the files, as a later build would have to.
+hashes, the names that a part asks others for, and the lists and the rows that both the index and a part have (`adds`, `graph` and `chain` are in
+both, each with the tables of its file, and must say the same). All of it is worked out again from the other things in the files, as a later build
+would have to.
 
 It cannot check `tested`, `layouts` and `layoutsHash`, or what the hash of a slice and the key of a unit are. They come
 from what is not in the files. It cannot check `blocked` and the origins of the members either, which the monomorphizer finds.
@@ -21,6 +22,7 @@ import Compiler.Facts.Files exposing (Facts)
 import Compiler.Facts.Gather as Gather exposing (Gathered)
 import Compiler.Facts.Hashes as Hashes
 import Compiler.Facts.Load as Load
+import Compiler.Facts.IndexFile as IndexFile
 import Compiler.Facts.Parts as Parts exposing (Name, Part, Stored)
 import Compiler.Facts.Rows as Rows
 import Compiler.IR.Mono as Mono
@@ -59,7 +61,7 @@ problem { index, parts } =
         -- The rows that the index has of each part, or nothing for one whose rows cannot be read.
         segments : List (Maybe Parts.Segment)
         segments =
-            List.map Parts.decodeSegment index.rows
+            List.map IndexFile.decodeSegment index.rows
 
         read : List Parts.Segment
         read =
@@ -109,9 +111,9 @@ sameRows gathered rows { index, parts } =
         nameHere specId =
             Parts.nameOf (StableNames.symbolOf gathered.registry specId)
 
-        specIds : Dict Name Mono.SpecId
-        specIds =
-            (Load.numbersOf gathered).specs
+        specOf : Name -> Maybe Mono.SpecId
+        specOf =
+            (Load.numbersOf gathered).specOf
 
         same : { a | strings : List String, rows : List Row, names : List Name } -> Mono.SpecId -> Dict Mono.SpecId row -> (row -> Codec.Acc -> Codec.Acc) -> Maybe Stored -> Bool
         same file =
@@ -150,7 +152,7 @@ sameRows gathered rows { index, parts } =
 
                 specRows : ( Name, Parts.SpecRows ) -> () -> Maybe String
                 specRows ( name, spec ) () =
-                    Dict.get name specIds
+                    specOf name
                         |> Maybe.andThen
                             (\specId ->
                                 firstOf
@@ -159,6 +161,11 @@ sameRows gathered rows { index, parts } =
                                     , \() -> check (sameHere specId rows.optimize (Rows.optimizeE ctx) spec.optimize) "optimizer's"
                                     , \() -> check (sameHere specId rows.closures (Rows.closuresE ctx) spec.closures) "closures'"
                                     , \() -> check (sameHere specId rows.emit (Rows.emitE ctx) spec.emit) "code generation's"
+
+                                    -- The rows that the index has too. Those that were read are the index's, and the file of the part must have the same.
+                                    , \() -> check (sameHere specId rows.adds (Rows.sourceE ctx) spec.adds) "adds"
+                                    , \() -> check (sameHere specId rows.graph (Rows.graphE ctx) spec.graph) "graph"
+                                    , \() -> check (sameHere specId rows.chain (Rows.chainE ctx) spec.chain) "chain"
                                     ]
                             )
                         |> Maybe.map (\what -> "the " ++ what ++ " row is read as another one, of " ++ spec.symbol)
@@ -175,7 +182,7 @@ sameRows gathered rows { index, parts } =
             in
             List.map2
                 (\name spec () ->
-                    Dict.get name specIds
+                    specOf name
                         |> Maybe.andThen
                             (\specId ->
                                 firstOf
@@ -203,7 +210,7 @@ sameRows gathered rows { index, parts } =
                 |> List.head
                 |> Maybe.map (\( specId, _, _ ) -> "the index has other members of lambda sets than the row of the closures, of " ++ StableNames.symbolOf gathered.registry specId)
     in
-    firstOf (List.map partRows parts ++ List.concatMap indexRows (List.filterMap Parts.decodeSegment index.rows) ++ [ holders ])
+    firstOf (List.map partRows parts ++ List.concatMap indexRows (List.filterMap IndexFile.decodeSegment index.rows) ++ [ holders ])
 
 
 {-| Tells whether these are the representations that the index has. They are what was chosen from the rows.
@@ -379,6 +386,15 @@ partProblem index inIndex rowsOf specs row part =
                         hash : (StableHash.Wide -> StableHash.Wide) -> Name
                         hash add =
                             StableHash.finishW (add StableHash.initW)
+
+                        -- What a row says does not depend on the tables of its file: the hash is of what its numbers stand for.
+                        shape : Maybe Stored -> Maybe ( List Int, Int )
+                        shape =
+                            Maybe.map (\item -> ( [ List.length item.rows, List.length item.strings, List.length item.specs, List.length item.lambdas ], item.vars ))
+
+                        asInIndex : Maybe Stored -> Maybe Stored -> Bool
+                        asInIndex here there =
+                            (shape here == shape there) && (hash (Hashes.maybeHash .lambdas file.links here) == hash (Hashes.maybeHash .lambdas inIndex.links there))
                     in
                     firstOf
                         [ \() -> check (Parts.nameOf spec.symbol == name) "the name is not that of the symbol"
@@ -402,6 +418,9 @@ partProblem index inIndex rowsOf specs row part =
                         , \() -> check (hash (Hashes.maybeHash .lambdas file.links spec.inline) == spec.offers.inline) "the hash of the inliner's row is wrong"
                         , \() -> check (hash (Hashes.maybeHash .lambdas file.links spec.optimize) == spec.offers.optimize) "the hash of the optimizer's row is wrong"
                         , \() -> check (hash (Hashes.maybeHash .lambdas file.links spec.emit) == spec.offers.emit) "the hash of code generation's row is wrong"
+                        , \() -> check (asInIndex spec.adds inIndexRow.adds) "the adds row is not the one that the index has"
+                        , \() -> check (asInIndex spec.graph inIndexRow.graph) "the graph row is not the one that the index has"
+                        , \() -> check (asInIndex spec.chain inIndexRow.chain) "the chain row is not the one that the index has"
                         ]
                         |> Maybe.map (\what -> what ++ " of " ++ spec.symbol)
 
@@ -427,7 +446,8 @@ partProblem index inIndex rowsOf specs row part =
          , \() -> check (row.specs == List.length part.specs) "the index has another number of specializations"
          , \() -> check (part.unit /= "" || List.all (\spec -> spec.slice == "") part.specs) "it has slices and no unit"
          , \() -> check (part.hoisted == List.length (List.filter isHoisted (List.take (List.length part.specs) part.names))) "the number of hoisted constants is wrong"
-         , \() -> check (List.filterMap (\i -> Dict.get i labelAt) row.asks == List.map .part part.asks) "the index has other parts that it reads"
+         , -- The index has them in the order of the names of their labels (`Compiler.Facts.IndexFile`), the file of the part in the order of the labels.
+           \() -> check (List.sort (List.filterMap (\i -> Dict.get i labelAt) row.asks) == List.sort (List.map .part part.asks) && List.length row.asks == List.length part.asks) "the index has other parts that it reads"
          , \() -> check (List.sort (List.map (\( member, _ ) -> file.links.rowOf member) part.members) == inTypes) "the members are not those in its types"
          ]
             ++ List.map specProblem (List.map2 Tuple.pair part.names part.specs)

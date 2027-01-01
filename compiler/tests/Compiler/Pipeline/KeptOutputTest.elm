@@ -102,6 +102,20 @@ suite =
                     |> List.map KeptOutput.refusal
                     -- The tests run on JavaScript, where no executable identifies the compiler, so that no cache is on.
                     |> Expect.equal [ Just "state-file-mode", Just "state-file-mode" ]
+        , test "refusal: tests that change nothing of what is written" <|
+            \_ ->
+                let
+                    base : Config.EcoConfig
+                    base =
+                        on Config.default
+
+                    plain : Config.TestConfig
+                    plain =
+                        base.test
+                in
+                [ { base | test = { plain | closureRoom = 0 } }, { base | test = { plain | loopCheck = 1024 } } ]
+                    |> List.map KeptOutput.refusal
+                    |> Expect.equal [ KeptOutput.refusal base, KeptOutput.refusal base ]
         , test "refusal: checks and reports" <|
             \_ ->
                 refusals |> List.map (\( _, config ) -> KeptOutput.refusal config) |> Expect.equal (List.map (\( word, _ ) -> Just word) refusals)
@@ -132,6 +146,7 @@ refusals =
     , ( "shuffle", { base | test = { test_ | shuffleSolver = True } } )
     , ( "test-setting", { base | test = { test_ | loopCheck = 1 } } )
     , ( "test-setting", { base | test = { test_ | inject = 1 } } )
+    , ( "test-setting", { base | test = { test_ | stubCheck = True } } )
     , ( "report", { base | mono = { mono | validate = True } } )
     , ( "report", { base | mono = { mono | diffDump = True } } )
     , ( "report", { base | mono = { mono | lss = { lss | report = True } } } )

@@ -1614,7 +1614,7 @@ specE ctx specId acc =
         st =
             acc.st
     in
-    symbolE ctx specId { acc | st = { st | specs = Set.insert specId st.specs, notes = ask (Reads.ofSpec specId ctx.tables.keys) st.notes } }
+    symbolE ctx specId { acc | st = { st | specs = Set.insert specId st.specs, notes = ask (Reads.ofSpec specId ctx.tables.globals) st.notes } }
 
 
 {-| Adds the symbol of a spec.
@@ -1784,8 +1784,8 @@ noteBytesEncode ctx f acc =
             met
 
         Mono.MonoVarGlobal _ specId _ ->
-            case Reads.ofSpec specId ctx.tables.keys of
-                Reads.Known ( global, _ ) ->
+            case Reads.ofSpec specId ctx.tables.globals of
+                Reads.Known global ->
                     case global of
                         Mono.Global (ModuleName.Canonical pkg moduleName) name ->
                             if pkg == Pkg.bytes && moduleName == "Bytes.Encode" && name == "encode" then

@@ -263,7 +263,8 @@ type alias VarInfo =
 
 {-| What code generation reads of the specializations, its own and others.
 
-  - `keys` has the global and the type of each specialization.
+  - `globals` has the global of each specialization. Code generation asks for no type of another specialization: a build need not have read it
+    (`Registry.Unfiled`).
   - `symbols` has the name of its function (`StableNames.symbolOf`).
   - `signatures` has the types of its parameters and result (`extractNodeSignature`).
   - `constructors` has the shape of a constructor.
@@ -281,7 +282,7 @@ type alias VarInfo =
 
 -}
 type alias Tables =
-    { keys : Reads.SpecTable ( Mono.Global, Mono.MonoType )
+    { globals : Reads.SpecTable Mono.Global
     , symbols : Reads.SpecTable String
     , signatures : Reads.SpecTable FuncSignature
     , constructors : Reads.SpecTable Mono.CtorShape
@@ -300,7 +301,7 @@ type alias Tables =
 -}
 onlyAsked : String -> Reads.Asks -> Tables -> Tables
 onlyAsked unit asks tables =
-    { keys = Reads.onlyAsked unit asks tables.keys
+    { globals = Reads.onlyAsked unit asks tables.globals
     , symbols = Reads.onlyAsked unit asks tables.symbols
     , signatures = Reads.onlyAsked unit asks tables.signatures
     , constructors = Reads.onlyAsked unit asks tables.constructors

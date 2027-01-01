@@ -8,19 +8,20 @@ module Compiler.MonoOpt.ListCombinatorsRun exposing (recognize, report)
 
 import Array
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.MonoOpt.ListCombinators as ListCombinators
 import Dict exposing (Dict)
 
 
 {-| Returns, keyed by SpecId, the combinator of every specialization that is one (`ListCombinators.ofGlobal`). A
-registry slot holding `Nothing` is left out.
+specialization that the program does not have is left out.
 -}
 recognize : Mono.SpecializationRegistry -> Dict Int ListCombinators.Combinator
 recognize registry =
-    Array.toIndexedList registry.reverseMapping
+    Array.toIndexedList (Registry.globals registry)
         |> List.foldl
             (\( specId, entry ) acc ->
-                case entry |> Maybe.andThen (Tuple.first >> ListCombinators.ofGlobal) of
+                case entry |> Maybe.andThen ListCombinators.ofGlobal of
                     Just comb ->
                         Dict.insert specId comb acc
 

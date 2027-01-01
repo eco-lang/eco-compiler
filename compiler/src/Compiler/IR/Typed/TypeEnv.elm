@@ -1,5 +1,6 @@
 module Compiler.IR.Typed.TypeEnv exposing
-    ( ModuleTypeEnv, GlobalTypeEnv
+    ( moduleTypeEnvBodyEncoderS, moduleTypeEnvBodyDecoderS, collectStringsFromModuleTypeEnv
+    , ModuleTypeEnv, GlobalTypeEnv
     , fromCanonical, emptyGlobal, emptyGlobalTypeEnv, mergeGlobalTypeEnv
     , moduleTypeEnvEncoder, moduleTypeEnvDecoder
     , globalTypeEnvEncoder, globalTypeEnvDecoder

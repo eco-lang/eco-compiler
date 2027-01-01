@@ -3,9 +3,10 @@ module Compiler.Monomorphize.Solver.Engine exposing
     , MonoKeys, MonoKeysRecord, MonoKeysCensus, disabledMonoKeys, recordFilingType
     , traverse, traverseNonempty, foldlS, liftIO
     , freshVar, enqueueSpec, scheduleReferenced, withinSpecLimits, Growth, noGrowth
+    , Indexed, noneIndexed, Reserved, noneReserved, Entry(..), entryOf, notFiled, anyNotFiled, indexAll, loopEnded, allFiled, reserveSpec, fileReserved, withinBreadth
     , StaleLog, StaleDemand, emptyStaleLog, recordDemand, LoopWrite(..), recordWrite, familyNumber
-    , ReadGuard, withGuard, noteRead, unionFact, targetFact, kernelFact, kernelText, ifaceNodeOf, ifaceNodeOfId, linkedNodeOf, unionOf, classOf, classesFor, kernelAliasesOf
-    , freshStore, resetItem, arraySetGrowing
+    , ReadGuard, withGuard, noteRead, unionFact, targetFact, kernelFact, kernelText, Slot(..), Bodies, DecodedBodies, Without, nothingWithout, ifaceOf, ifaceOfId, slotOf, linkedNodeOf, bodiesNow, decodedForNames, withBodyOf, withModuleOf, withModules, unionOf, classOf, classesFor, kernelAliasesOf
+    , freshStore, resetItem, arraySetGrowing, hasNode, isInFile
     , mvarIdKey, pointKey
     , GlobalRef, globalIdOf, globalRef, mintGlobalId, nodeOf, nodeOfMono, nodeOfId, nodeGlobals, annotationOf, annotationOfId, lssSignatureOf, putLssSignature
     , AliasKey, AliasVerdict(..), ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, FamilyKey(..), KeyQualifier(..), MemberKey(..), MemberSource(..), MonoMemo, NumberInstance, NumberMultiEntry, OpenLets, QEntry(..), QPre(..), QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, closeBinding, consS, consDeepS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, insertVar, markDirty, rootTieKey, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, memberIdFor, memberKeyToString, memberTokens, parseCaptureSig, printCaptureSig, CaptureSigEntry, SigToken(..), SigMember(..), membersClass, memoizedSignatureTrivial, mixTag, qualifiedRawKey, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordMuTied, widenConsumed, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, specWidenedKeyOf, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
@@ -72,7 +73,7 @@ the member's key, a `MemberKey`. The key forms, written as the strings
     `g|<global>|<qualifier>` key instead, so that it is the same member a
     grounded reference to the global gives.
 
-The supply is seeded above the source lambda ids, so a raw lambda id and an
+The supply starts at `TypeIds.firstRunId`, above all source lambda ids, so a raw lambda id and an
 interned id never collide. A raw lambda id is used un-interned in signatures,
 and wherever LSS is off or no spec is being translated.
 
@@ -85,9 +86,10 @@ of `LssStats` do more than count (see its docstring).
 @docs MonoKeys, MonoKeysRecord, MonoKeysCensus, disabledMonoKeys, recordFilingType
 @docs traverse, traverseNonempty, foldlS, liftIO
 @docs freshVar, enqueueSpec, scheduleReferenced, withinSpecLimits, Growth, noGrowth
+@docs Indexed, noneIndexed, Reserved, noneReserved, Entry, entryOf, notFiled, anyNotFiled, indexAll, loopEnded, allFiled, reserveSpec, fileReserved, withinBreadth
 @docs StaleLog, StaleDemand, emptyStaleLog, recordDemand, LoopWrite, recordWrite, familyNumber
-@docs ReadGuard, withGuard, noteRead, unionFact, targetFact, kernelFact, kernelText, ifaceNodeOf, ifaceNodeOfId, linkedNodeOf, unionOf, classOf, classesFor, kernelAliasesOf
-@docs freshStore, resetItem, arraySetGrowing
+@docs ReadGuard, withGuard, noteRead, unionFact, targetFact, kernelFact, kernelText, Slot, Bodies, DecodedBodies, Without, nothingWithout, ifaceOf, ifaceOfId, slotOf, linkedNodeOf, bodiesNow, decodedForNames, withBodyOf, withModuleOf, withModules, unionOf, classOf, classesFor, kernelAliasesOf
+@docs freshStore, resetItem, arraySetGrowing, hasNode, isInFile
 @docs mvarIdKey, pointKey
 @docs GlobalRef, globalIdOf, globalRef, mintGlobalId, nodeOf, nodeOfMono, nodeOfId, nodeGlobals, annotationOf, annotationOfId, lssSignatureOf, putLssSignature
 @docs AliasKey, AliasVerdict, ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, FamilyKey, KeyQualifier, MemberKey, MemberSource, MonoMemo, NumberInstance, NumberMultiEntry, OpenLets, QEntry, QPre, QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, closeBinding, consS, consDeepS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, insertVar, markDirty, rootTieKey, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, memberIdFor, memberKeyToString, memberTokens, parseCaptureSig, printCaptureSig, CaptureSigEntry, SigToken, SigMember, membersClass, memoizedSignatureTrivial, mixTag, qualifiedRawKey, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordMuTied, widenConsumed, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, specWidenedKeyOf, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
@@ -106,6 +108,7 @@ import Compiler.IR.Mono.Intern as Intern exposing (Intern)
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Typed.BodyHash as BodyHash
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.IR.Typed.Stub as Stub
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Monomorphize.Analysis as Analysis
@@ -116,6 +119,7 @@ import Compiler.Type.UnionFind as UF
 import Data.BitSet as BitSet exposing (BitSet)
 import Data.NonEmptyList as NE
 import Data.Set as EverySet
+import Data.Map as DMap
 import Dict as CoreDict exposing (Dict)
 import Hash exposing (Hashed)
 import Kv exposing (Kv)
@@ -232,7 +236,7 @@ is complete, and is used when a spec is translated again by itself
 
 `spec` names the spec in that message. `nodes` are the definitions that may be
 read whole. `globals` are those whose annotation, signature and interface
-(`ifaceNodeOf`) may be read. `vars` and `lambdas` are the ids the record's
+(`ifaceOf`) may be read. `vars` and `lambdas` are the ids the record's
 hashes cover. A type variable numbered from `firstFresh` on was made by the
 solver, and asking for its class is allowed.
 
@@ -1626,7 +1630,7 @@ freeLocalsOf raw env =
     let
         names : Maybe (List String)
         names =
-            Array.get raw env.lambdaFreeLocals |> Maybe.andThen identity
+            CoreDict.get raw env.lambdaFreeLocals
     in
     case env.guard of
         Nothing ->
@@ -2365,8 +2369,11 @@ A global with many specs is put on `Growth.asked`, for the driver to find out wh
 specs can ever end (`Compiler.Monomorphize.Solver.PolymorphicRecursion`). The number is only
 the occasion to ask: the answer does not depend on it.
 
+The type is `Nothing` for a spec of the state file that is not filed (`Indexed`). It is counted
+like any other, and its size is not measured (`checkSpecWatchdogs`).
+
 -}
-checkScheduledSpec : Mono.Global -> Mono.MonoType -> S -> ( Maybe Failure, S )
+checkScheduledSpec : Mono.Global -> Maybe Mono.MonoType -> S -> ( Maybe Failure, S )
 checkScheduledSpec global monoType s =
     let
         count =
@@ -2401,7 +2408,8 @@ specsBeforeAsking =
 
 `roots` are the globals of the seeded specs. `asked` are the globals that got many specs, and
 `settled` those whose specs are known to end. `local` holds the groups of local functions
-found to call each other at ever larger types, each described by its message.
+found to call each other at ever larger types, each described by its message. `decided` counts the globals that the check was asked for
+and decided, and `walked` the definitions that it translated for them.
 
 -}
 type alias Growth =
@@ -2409,6 +2417,8 @@ type alias Growth =
     , asked : List Mono.Global
     , settled : Kv Mono.Global ()
     , local : List String
+    , decided : Int
+    , walked : Int
     }
 
 
@@ -2416,7 +2426,7 @@ type alias Growth =
 -}
 noGrowth : Growth
 noGrowth =
-    { roots = [], asked = [], settled = Kv.empty, local = [] }
+    { roots = [], asked = [], settled = Kv.empty, local = [], decided = 0, walked = 0 }
 
 
 {-| Checks a newly scheduled spec of `global` at `monoType` against the spec
@@ -2425,13 +2435,16 @@ watchdogs in `env.limits`, returning a `LimitExceeded` failure when one trips.
 The breadth watchdog trips when `count`, the global's count in
 `S.scheduledByGlobal` with this spec included, is above `specBreadth`. The size
 watchdog trips when `monoType` has more than `specTypeNodes` nodes. A limit of 0
-or less disables its check. The watchdogs exist because polymorphic recursion
+or less disables its check. The type is `Nothing` for a spec of the state file that is
+not filed: the file says that its type was within the limit of the build that wrote it,
+and a build with a lower limit files every spec of the file
+(`Compiler.Monomorphize.Solver.SpecState.load`). The watchdogs exist because polymorphic recursion
 through annotated mutually recursive definitions is legal Elm and can demand
 ever larger types without end. The message names the global being specialized
 when there is one.
 
 -}
-checkSpecWatchdogs : Mono.Global -> Mono.MonoType -> Int -> S -> Maybe Failure
+checkSpecWatchdogs : Mono.Global -> Maybe Mono.MonoType -> Int -> S -> Maybe Failure
 checkSpecWatchdogs global monoType count s =
     let
         limits =
@@ -2451,7 +2464,7 @@ checkSpecWatchdogs global monoType count s =
     if limits.specBreadth > 0 && count > limits.specBreadth then
         Just (LimitExceeded (Registry.breadthLimitMessage Registry.EndlessCheckPassed global count limits.specBreadth ++ context ()))
 
-    else if limits.specTypeNodes > 0 && not (Mono.typeNodesWithin limits.specTypeNodes monoType) then
+    else if limits.specTypeNodes > 0 && not (Maybe.withDefault True (Maybe.map (Mono.typeNodesWithin limits.specTypeNodes) monoType)) then
         Just (LimitExceeded (Registry.typeNodesLimitMessage Registry.EndlessCheckPassed global limits.specTypeNodes ++ context ()))
 
     else
@@ -2464,7 +2477,70 @@ global passes the two spec watchdogs that look at one spec, its breadth and its 
 -}
 withinSpecLimits : Mono.Global -> Mono.MonoType -> Int -> S -> Bool
 withinSpecLimits global monoType count s =
-    checkSpecWatchdogs global monoType count s == Nothing
+    checkSpecWatchdogs global (Just monoType) count s == Nothing
+
+
+{-| A definition of the program: its node, or what its stub has of it (`Compiler.IR.Typed.Stub`) if its
+module is not decoded. The number of parameters in that is the one after the passes that run before the
+monomorphizer. A definition that the stub has whole is `There`.
+-}
+type Slot
+    = There (TOpt.Node TypeIds.MVarId)
+    | NotDecoded (Stub.Shape TypeIds.MVarId)
+
+
+{-| The bodies that are not decoded, and how to get them. `decode` gives the nodes of modules, named as
+`ModuleName.toComparableCanonical` does, as they are in the whole program.
+
+`waiting` are the modules that are not decoded.
+
+`before` has the nodes of the modules that were decoded during the run as they are before the passes. `count` says how many
+these are, each of them decoded once, and `forNames` how many were decoded for the names of members only (`bodiesNow`), and not kept.
+
+-}
+type alias Bodies =
+    { decode : Dict String () -> DecodedBodies
+    , waiting : Dict String ()
+    , before : Dict String (TOpt.Node TypeIds.MVarId)
+    , count : Int
+    , forNames : Int
+    }
+
+
+{-| The nodes of some modules, by `BodyHash.globalName`, before the passes and after them, and the classes of
+their type variables.
+-}
+type alias DecodedBodies =
+    { before : Dict String (TOpt.Node TypeIds.MVarId)
+    , after : List ( TOpt.Global, TOpt.Node TypeIds.MVarId )
+    , classes : Dict Int Vars.SuperType
+    }
+
+
+{-| What the program has of the modules that are not decoded when the solver starts.
+
+  - `outside`: their definitions with a body, as `NotDecoded` has them.
+  - `holders` and `freeLocals`: what `Env.lambdaHolders` and `Env.lambdaFreeLocals` have of their lambdas.
+  - `decode`: as in `Bodies`.
+
+-}
+type alias Without =
+    { outside : DMap.Dict String TOpt.Global (Stub.Shape TypeIds.MVarId)
+    , holders : Dict Int String
+    , freeLocals : Dict Int (List String)
+    , decode : Dict String () -> DecodedBodies
+    }
+
+
+{-| For a program of which every body is there.
+-}
+nothingWithout : Without
+nothingWithout =
+    { outside = DMap.empty
+    , holders = CoreDict.empty
+    , freeLocals = CoreDict.empty
+    , decode = \_ -> { before = CoreDict.empty, after = [], classes = CoreDict.empty }
+    }
 
 
 {-| The run's inputs and settings, kept in `S.env`. Most of them stay as they
@@ -2487,10 +2563,10 @@ added to it: it is a fact of that spec and goes with the store.
 
 `lambdaTotal`, `arrowTotal` and the `stamp*` counts are for the LSS report: they
 describe the source lambdas and arrows that `AssignMVarIds` gave ids to.
-`limits` holds the spec watchdog limits. `lambdaFreeLocals` holds, at the index
-of each source lambda's id (`srcLambdaKey`), the sorted local names its body
-uses without binding them (`Compiler.IR.Typed.FreeLocals.lambdaTable`),
-`Nothing` for an id with no entry. It is empty with LSS off, and capture
+`limits` holds the spec watchdog limits. `lambdaFreeLocals` holds, by each source
+lambda's id (`srcLambdaKey`), the sorted local names its body uses without binding
+them (`Compiler.IR.Typed.FreeLocals.lambdaTable`). It is no array, since the ids of
+one module are as far apart as there are modules. It is empty with LSS off, and capture
 signatures are built from it. `lambdaHolders` gives a source lambda a name
 derived from the program's content (`FreeLocals.lambdaHolders`), which orders
 members in a way that does not depend on their ids. `test` holds the checks and
@@ -2501,7 +2577,8 @@ except in a check (`ReadGuard`).
 -}
 type alias Env =
     { globalIds : GlobalIds
-    , nodesById : Array (TOpt.Node TypeIds.MVarId)
+    , nodesById : Array Slot
+    , bodies : Bodies
     , annotationsById : Array (Maybe (Can.Annotation TypeIds.MVarId))
     , globalTypeEnv : TypeEnv.GlobalTypeEnv
     , currentModule : ModuleName.Canonical
@@ -2515,7 +2592,7 @@ type alias Env =
     , stampArrowsInNone : Int
     , stampArrowsUnstampedInPartial : Int
     , limits : Config.SpecLimits
-    , lambdaFreeLocals : Array (Maybe (List String))
+    , lambdaFreeLocals : Dict Int (List String)
     , kernelAliasArities : Dict ( String, String, String ) (List ( String, Int ))
     , shuffleSeed : Int -- not 0 takes work items in another order, a test of order independence
     , test : Config.TestConfig
@@ -2542,11 +2619,21 @@ order of globals, so those tables are read and written by id and not listed.
 `intern` is the hash-cons table for `MonoType`s: equal types interned in it
 share one value. `currentGlobal` is the global whose spec is being translated.
 
+`inFile` is for the specs that were taken from the state file and whose node nobody has asked for yet
+(`Compiler.Monomorphize.Solver.SpecState.installReached`). Such a spec has `Nothing` in `nodes` and here the
+number of its first closure, with which its node is read when it is asked for; every other spec has -1, and a
+spec beyond the end of the array counts as one of those. So `Nothing` in `nodes` alone does not say that a
+spec has no node: `hasNode` does.
+
+`indexed` is for the specs of a state file that have their `SpecId` and no row in the registry yet (`Indexed`).
+So `Nothing` in the registry's `reverseMapping` alone does not say that there is no such spec: `entryOf` does.
+
 -}
 type alias S =
     { -- Run-global
       worklist : List WorkItem
     , nodes : Array (Maybe Mono.MonoNode)
+    , inFile : Array Int
     , scheduled : BitSet
     , dirtySpecs : BitSet
     , dirtyList : List Mono.SpecId
@@ -2555,6 +2642,7 @@ type alias S =
     , scheduledByGlobal : Kv Mono.Global Int -- how many specs of each global were scheduled, for the breadth watchdog
     , growth : Growth -- for the check of polymorphic recursion
     , registry : Mono.SpecializationRegistry
+    , indexed : Indexed
     , ports : List Mono.PortRegistration
     , lambdaCounter : Int
     , kernelArgCounter : Int -- names the locals an over-applied kernel call's arguments are bound to
@@ -2839,7 +2927,7 @@ globalRef ((TOpt.Global home name) as g) s =
 
 {-| Returns a global's node, if it has one, to be read whole. A guard allows
 that for the spec's own definition and what it links to. For what a translation
-reads of another global's node see `ifaceNodeOf`.
+reads of another global's node see `ifaceOf`.
 -}
 nodeOf : TOpt.Global -> Env -> Maybe (TOpt.Node TypeIds.MVarId)
 nodeOf g env =
@@ -2851,25 +2939,25 @@ nodeOf g env =
             allowed guard (CoreDict.member (BodyHash.globalName g) guard.nodes) ("the whole node of " ++ BodyHash.globalName g) (linkedNodeOf g env)
 
 
-{-| Returns a global's node, for a caller that reads no more of it, links
+{-| Returns what there is of a global, for a caller that reads no more of it, links
 followed, than its interface: what kind of node it is, its declared arity, and
 the kernel it is an alias of. `ReadSet.interfaceHash` hashes that interface.
 -}
-ifaceNodeOf : TOpt.Global -> Env -> Maybe (TOpt.Node TypeIds.MVarId)
-ifaceNodeOf g env =
+ifaceOf : TOpt.Global -> Env -> Maybe Slot
+ifaceOf g env =
     case env.guard of
         Nothing ->
-            linkedNodeOf g env
+            slotOf g env
 
         Just guard ->
-            allowed guard (CoreDict.member (BodyHash.globalName g) guard.globals) ("the interface of " ++ BodyHash.globalName g) (linkedNodeOf g env)
+            allowed guard (CoreDict.member (BodyHash.globalName g) guard.globals) ("the interface of " ++ BodyHash.globalName g) (slotOf g env)
 
 
-{-| Returns the node of the global with id `id`, to be read no further than
-`ifaceNodeOf` allows.
+{-| Returns what there is of the global with id `id`, to be read no further than
+`ifaceOf` allows.
 -}
-ifaceNodeOfId : Int -> Env -> Maybe (TOpt.Node TypeIds.MVarId)
-ifaceNodeOfId id env =
+ifaceOfId : Int -> Env -> Maybe Slot
+ifaceOfId id env =
     case env.guard of
         Nothing ->
             Array.get id env.nodesById
@@ -2879,17 +2967,174 @@ ifaceNodeOfId id env =
 
 
 {-| Returns a global's node without checking the guard. It is meant for the
-target of a link whose own node was read through `nodeOf` or `ifaceNodeOf`,
+target of a link whose own node was read through `nodeOf`,
 whose fact covers the target too.
 -}
 linkedNodeOf : TOpt.Global -> Env -> Maybe (TOpt.Node TypeIds.MVarId)
-linkedNodeOf (TOpt.Global home name) env =
+linkedNodeOf g env =
+    wholeOf env (slotOf g env)
+
+
+{-| Returns what there is of a global without checking the guard, for a caller that reads no more than its
+interface, or only whether it has a node. It is meant for the target of a link too, as `linkedNodeOf` is.
+-}
+slotOf : TOpt.Global -> Env -> Maybe Slot
+slotOf (TOpt.Global home name) env =
     case GlobalIds.idOf (Mono.Global home name) env.globalIds of
         Just id ->
             Array.get id env.nodesById
 
         Nothing ->
             Nothing
+
+
+{-| The node of a definition, to be read whole. Where a step can need the body of a module that is not
+decoded, it has it decoded first (`withBodyOf`), so that this finds it. It stops the compiler if it does not:
+whatever would be taken for the node then would be wrong without a sign of it.
+-}
+wholeOf : Env -> Maybe Slot -> Maybe (TOpt.Node TypeIds.MVarId)
+wholeOf _ slot =
+    case slot of
+        Just (There node) ->
+            Just node
+
+        Just (NotDecoded shape) ->
+            crashFailure (EngineBug ("the body of a definition is read whose module is not decoded: " ++ shapeText shape))
+
+        Nothing ->
+            Nothing
+
+
+shapeText : Stub.Shape TypeIds.MVarId -> String
+shapeText shape =
+    case shape of
+        Stub.Group cycle ->
+            "the group of " ++ String.join ", " cycle.members
+
+        Stub.Body definition ->
+            "one that names " ++ String.join ", " definition.names
+
+        Stub.Whole _ ->
+            "one that is whole"
+
+
+{-| Returns, for a global whose module is not decoded, what decodes it and returns its nodes. It is for a caller that
+cannot give the state back, and that has to keep the nodes itself: each call decodes the module again.
+-}
+bodiesNow : Env -> TOpt.Global -> Maybe (() -> List ( TOpt.Global, TOpt.Node TypeIds.MVarId ))
+bodiesNow env ((TOpt.Global home _) as g) =
+    case slotOf g env of
+        Just (NotDecoded _) ->
+            Just (\() -> (env.bodies.decode (CoreDict.singleton (ModuleName.toComparableCanonical home) ())).after)
+
+        _ ->
+            Nothing
+
+
+{-| Counts modules that `bodiesNow` has decoded.
+-}
+decodedForNames : Int -> S -> S
+decodedForNames n s =
+    if n == 0 then
+        s
+
+    else
+        let
+            env : Env
+            env =
+                s.env
+
+            bodies : Bodies
+            bodies =
+                env.bodies
+        in
+        { s | env = { env | bodies = { bodies | forNames = bodies.forNames + n } } }
+
+
+{-| Makes sure that the module of a global is decoded, if its stub does not have the global whole, or has only
+a link that leads to one that it does not have whole.
+-}
+withBodyOf : TOpt.Global -> S -> S
+withBodyOf ((TOpt.Global home _) as g) s =
+    case slotOf g s.env of
+        Just (NotDecoded _) ->
+            case withModules (CoreDict.singleton (ModuleName.toComparableCanonical home) ()) s of
+                s1 ->
+                    case slotOf g s1.env of
+                        Just (There _) ->
+                            s1
+
+                        _ ->
+                            crashFailure (EngineBug ("a module has no body for " ++ BodyHash.globalName g))
+
+        Just (There (TOpt.Link target)) ->
+            if target == g then
+                s
+
+            else
+                withBodyOf target s
+
+        _ ->
+            s
+
+
+{-| Makes sure that the module of a global is decoded, whatever its stub has of the global.
+-}
+withModuleOf : Mono.Global -> S -> S
+withModuleOf global s =
+    case global of
+        Mono.Global home _ ->
+            let
+                name : String
+                name =
+                    ModuleName.toComparableCanonical home
+            in
+            if CoreDict.member name s.env.bodies.waiting then
+                withModules (CoreDict.singleton name ()) s
+
+            else
+                s
+
+        Mono.Accessor _ ->
+            s
+
+
+{-| Decodes modules and puts their nodes in the place of what the stubs have. Names are as `ModuleName.toComparableCanonical` gives them.
+-}
+withModules : Dict String () -> S -> S
+withModules modules s =
+    let
+        env : Env
+        env =
+            s.env
+
+        bodies : Bodies
+        bodies =
+            env.bodies
+
+        decoded : DecodedBodies
+        decoded =
+            bodies.decode modules
+    in
+    { s
+        | env =
+            { env
+                | nodesById =
+                    List.foldl
+                        (\( TOpt.Global home name, node ) acc ->
+                            case GlobalIds.idOf (Mono.Global home name) env.globalIds of
+                                Just id ->
+                                    Array.set id (There node) acc
+
+                                Nothing ->
+                                    crashFailure (EngineBug ("withModules: a module that was decoded has the definition " ++ name ++ ", which its stub does not name"))
+                        )
+                        env.nodesById
+                        decoded.after
+                , superStatic = CoreDict.union decoded.classes env.superStatic
+                , bodies = { bodies | waiting = CoreDict.diff bodies.waiting modules, before = CoreDict.union decoded.before bodies.before, count = bodies.count + CoreDict.size modules }
+            }
+    }
 
 
 {-| Tells whether the global with id `id` is one of `guard.globals`. A global
@@ -2946,10 +3191,10 @@ nodeOfId : Int -> Env -> Maybe (TOpt.Node TypeIds.MVarId)
 nodeOfId id env =
     case env.guard of
         Nothing ->
-            Array.get id env.nodesById
+            wholeOf env (Array.get id env.nodesById)
 
         Just guard ->
-            allowed guard (CoreDict.member (globalText id env) guard.nodes) ("the whole node of " ++ idText id env) (Array.get id env.nodesById)
+            allowed guard (CoreDict.member (globalText id env) guard.nodes) ("the whole node of " ++ idText id env) (wholeOf env (Array.get id env.nodesById))
 
 
 {-| Returns the globals that have a node, in sorted order
@@ -3483,9 +3728,13 @@ spec already scheduled, the spec is marked dirty (`enqueueSpecCommit`). A new
 spec has the key of its annotation-widened type recorded
 (`recordSpecWidenedKey`).
 
+While specs of a state file are not filed (`Indexed`), a demand that finds no row in the registry asks
+`reserved` whether the file has the spec. If it has, the spec is filed under the `SpecId` that it has there,
+with the type of the demand, and counts as created now.
+
 -}
-enqueueSpec : Mono.Global -> Mono.MonoType -> S -> ( Mono.SpecId, S )
-enqueueSpec global demanded sIn =
+enqueueSpec : Reserved -> Mono.Global -> Mono.MonoType -> S -> ( Mono.SpecId, S )
+enqueueSpec reserved global demanded sIn =
     let
         closed =
             Mono.resolveNumberType (\_ -> False) demanded
@@ -3500,7 +3749,7 @@ enqueueSpec global demanded sIn =
                 ( closed, sIn )
     in
     if s0.env.lss.enabled then
-        case enqueueSpecKeyed global monoType s0 of
+        case enqueueSpecKeyed reserved global monoType s0 of
             ( sid, s1 ) ->
                 if s1.staleLog.on then
                     ( sid, recordDemand sid monoType (recordGrowth sid monoType s0 s1) )
@@ -3596,7 +3845,8 @@ recordEdges refs s =
 
 
 {-| Pushes one spec onto the worklist and checks it with `checkScheduledSpec`,
-recording a failure as pending. A spec already scheduled is left alone.
+recording a failure as pending. A spec already scheduled is left alone. A spec of the state file
+that is not filed is counted and checked by its global (`Indexed`).
 -}
 scheduleSpec : Mono.SpecId -> S -> S
 scheduleSpec specId s =
@@ -3610,17 +3860,24 @@ scheduleSpec specId s =
                     | scheduled = BitSet.insertGrowing specId s.scheduled
                     , worklist = SpecializeGlobal specId :: s.worklist
                 }
-        in
-        case Registry.lookupSpecKey specId s1.registry of
-            Just ( global, monoType ) ->
+
+            checked : Mono.Global -> Maybe Mono.MonoType -> S
+            checked global monoType =
                 case checkScheduledSpec global monoType s1 of
                     ( Just failure, s2 ) ->
                         notePendingFailure failure s2
 
                     ( Nothing, s2 ) ->
                         s2
+        in
+        case entryOf specId s1 of
+            Filed global monoType ->
+                checked global (Just monoType)
 
-            Nothing ->
+            NotFiled global ->
+                checked global Nothing
+
+            NoSpec ->
                 s1
 
 
@@ -3719,8 +3976,8 @@ set in that spec's type was ⊤, so the first demand past the budget can still
 create a new spec. Only creation counts against the budget.
 
 -}
-enqueueSpecKeyed : Mono.Global -> Mono.MonoType -> S -> ( Mono.SpecId, S )
-enqueueSpecKeyed global monoType sIn =
+enqueueSpecKeyed : Reserved -> Mono.Global -> Mono.MonoType -> S -> ( Mono.SpecId, S )
+enqueueSpecKeyed reserved global monoType sIn =
     let
         ( gid, s0 ) =
             mintGlobalId global sIn
@@ -3745,7 +4002,7 @@ enqueueSpecKeyed global monoType sIn =
 
         ( ( specId, reg1, hit ), sProbe ) =
             if underBudget then
-                ( Registry.getOrCreateSpecIdExact global monoType sPre.registry, sPre )
+                probeExact reserved global monoType sPre
 
             else
                 ( Registry.getOrCreateSpecIdKeyed global (Maybe.withDefault monoType maybeWidened) monoType sPre.registry
@@ -3759,7 +4016,7 @@ enqueueSpecKeyed global monoType sIn =
             bumpKeyedHit hit sProbe
 
         created =
-            reg1.nextId > s.registry.nextId
+            hit == Registry.CreatedNew
 
         stats0 =
             s.lssStats
@@ -3801,6 +4058,46 @@ enqueueSpecKeyed global monoType sIn =
                     s1
     in
     enqueueSpecCommit specId s2.registry storedChanged s2
+
+
+{-| Finds or creates the spec of a demand under the spec budget, as `Registry.getOrCreateSpecIdExact` does,
+and looks among the specs of the state file that are not filed before it creates one (`Indexed`).
+
+A spec found there gets its row under the `SpecId` that it has, and is noted in `Indexed.hits`. If the key
+of the demand is that of a spec which is filed already, or of another global, the keys of the file are not
+those of this compiler: a failure is recorded, which ends the loop.
+
+-}
+probeExact : Reserved -> Mono.Global -> Mono.MonoType -> S -> ( ( Mono.SpecId, Mono.SpecializationRegistry, Registry.KeyedHit ), S )
+probeExact reserved global monoType s =
+    if not (anyNotFiled s) then
+        ( Registry.getOrCreateSpecIdExact global monoType s.registry, s )
+
+    else
+        case Mono.specKeyMapGet (Mono.SpecKey global monoType) s.registry.mapping of
+            Just specId ->
+                ( ( specId, s.registry, Registry.HitIdentical ), s )
+
+            Nothing ->
+                case reserved global monoType s of
+                    ( Just specId, s1 ) ->
+                        if notFiled specId s1 == Just global then
+                            let
+                                filed : Indexed
+                                filed =
+                                    filedNow specId s1.indexed
+                            in
+                            ( ( specId, rowAt specId global monoType s1.registry, Registry.CreatedNew )
+                            , { s1 | indexed = { filed | hits = specId :: filed.hits } }
+                            )
+
+                        else
+                            ( Registry.getOrCreateSpecIdExact global monoType s1.registry
+                            , notePendingFailure (EngineBug "a demand has the filing key of another spec of the state file") s1
+                            )
+
+                    ( Nothing, s1 ) ->
+                        ( Registry.getOrCreateSpecIdExact global monoType s1.registry, s1 )
 
 
 
@@ -4335,6 +4632,268 @@ arraySetGrowing index value arr =
 
     else
         Array.set index value (Array.append arr (Array.repeat (index - len + 1) Nothing))
+
+
+{-| Tells whether the node of a spec is in the state file and has not been read (`S.inFile`).
+-}
+isInFile : Mono.SpecId -> S -> Bool
+isInFile specId s =
+    case Array.get specId s.inFile of
+        Just base ->
+            base >= 0
+
+        Nothing ->
+            False
+
+
+{-| Tells whether a spec has a node: one that the run has, or one that is in the state file and has not been
+read (`S.inFile`).
+-}
+hasNode : Mono.SpecId -> S -> Bool
+hasNode specId s =
+    case Array.get specId s.nodes of
+        Just (Just _) ->
+            True
+
+        _ ->
+            isInFile specId s
+
+
+
+-- ====== SPECS OF THE STATE FILE THAT ARE NOT FILED ======
+
+
+{-| The specs of a state file as far as the run has not filed them in the registry
+(`Compiler.Monomorphize.Solver.SpecState`). Such a spec has its `SpecId`, which the references of the file's
+records name, and no row in the registry: its type is in the file, and is read when something asks for it.
+
+`keys` leads from the filing key of every spec of the file to its `SpecId`, filed or not. `globals` has, by
+`SpecId`, the global of each spec that is not filed, and `Nothing` for every other: a spec that is filed, and a
+`SpecId` that is no spec of the file. `hits` are the specs that a demand filed when it found their key
+(`enqueueSpec`), newest first: the type that the file has for each is still to be compared with the type of
+the demand.
+
+A spec that is not filed is not a spec that is not there. Whoever finds no row in the registry asks
+`entryOf`.
+
+-}
+type alias Indexed =
+    { keys : Dict ( Int, Int ) Mono.SpecId
+    , globals : Array (Maybe Mono.Global)
+    , hits : List Mono.SpecId
+    }
+
+
+{-| The `Indexed` of a run that has every spec in its registry.
+-}
+noneIndexed : Indexed
+noneIndexed =
+    { keys = CoreDict.empty, globals = Array.empty, hits = [] }
+
+
+{-| Finds the spec of the state file that a demand for a global at a type means, by the filing key of the
+demand, and returns its `SpecId` if the file has one. The key is made by
+`Compiler.Monomorphize.Solver.MonoKeys.reservedFor`, which this module cannot name, so the caller of
+`enqueueSpec` passes it.
+-}
+type alias Reserved =
+    Mono.Global -> Mono.MonoType -> S -> ( Maybe Mono.SpecId, S )
+
+
+{-| The `Reserved` that finds nothing, for a caller that files a spec which is no demand of a translation.
+-}
+noneReserved : Reserved
+noneReserved _ _ s =
+    ( Nothing, s )
+
+
+{-| What the run has of a `SpecId`: a row in the registry, a spec of the state file that is not filed, of which
+only the global is at hand, or nothing.
+-}
+type Entry
+    = Filed Mono.Global Mono.MonoType
+    | NotFiled Mono.Global
+    | NoSpec
+
+
+{-| Returns what the run has of a `SpecId`.
+-}
+entryOf : Mono.SpecId -> S -> Entry
+entryOf specId s =
+    case Registry.lookupSpecKey specId s.registry of
+        Just ( global, monoType ) ->
+            Filed global monoType
+
+        Nothing ->
+            case notFiled specId s of
+                Just global ->
+                    NotFiled global
+
+                Nothing ->
+                    NoSpec
+
+
+{-| Returns the global of a spec of the state file that is not filed, and `Nothing` for any other `SpecId`.
+-}
+notFiled : Mono.SpecId -> S -> Maybe Mono.Global
+notFiled specId s =
+    Maybe.andThen identity (Array.get specId s.indexed.globals)
+
+
+{-| Tells whether the run keeps the keys of a state file, which it does while a spec of the file may be
+without its row in the registry (`indexSpec`).
+-}
+anyNotFiled : S -> Bool
+anyNotFiled s =
+    not (CoreDict.isEmpty s.indexed.keys)
+
+
+{-| Tells the run the filing keys of the specs of a state file, filed or not, for the demands that find
+no row in the registry (`enqueueSpec`).
+-}
+indexAll : Dict ( Int, Int ) Mono.SpecId -> S -> S
+indexAll keys s =
+    let
+        indexed : Indexed
+        indexed =
+            s.indexed
+    in
+    { s | indexed = { indexed | keys = keys } }
+
+
+{-| Returns the run once its loop has ended and `live` tells which specs the roots reach. No demand comes any more, so
+the keys of the file go. A spec that is not filed and that no root reaches is no spec of the program, and counts as
+none (`NoSpec`).
+-}
+loopEnded : BitSet -> S -> S
+loopEnded live s =
+    let
+        ifLive : Mono.SpecId -> Maybe Mono.Global -> Maybe Mono.Global
+        ifLive specId global =
+            if BitSet.member specId live then
+                global
+
+            else
+                Nothing
+    in
+    { s | indexed = { keys = CoreDict.empty, globals = Array.indexedMap ifLive s.indexed.globals, hits = [] } }
+
+
+{-| Returns the run once every spec of the state file is filed. It keeps nothing of the file's keys.
+-}
+allFiled : S -> S
+allFiled s =
+    { s | indexed = noneIndexed }
+
+
+{-| Gives the next `SpecId` to a spec of the state file of this global, without filing it.
+-}
+reserveSpec : Mono.Global -> S -> ( Mono.SpecId, S )
+reserveSpec global s =
+    let
+        registry : Mono.SpecializationRegistry
+        registry =
+            s.registry
+
+        specId : Mono.SpecId
+        specId =
+            registry.nextId
+
+        indexed : Indexed
+        indexed =
+            s.indexed
+    in
+    ( specId
+    , { s
+        | registry = { registry | nextId = specId + 1, reverseMapping = Array.push Nothing registry.reverseMapping }
+        , indexed = { indexed | globals = arraySetGrowing specId (Just global) indexed.globals }
+      }
+    )
+
+
+{-| Files a spec of the state file that is not filed, under its own `SpecId`, at the type that the file has
+for it. It does what `enqueueSpec` does for a new spec under the spec budget, and schedules nothing.
+
+It is an error when the `SpecId` is not such a spec, and when the registry has the global at that type under
+another `SpecId` already. The second means that two specs of the file are one here, or that a demand for the
+spec did not find its key in the file.
+
+-}
+fileReserved : Mono.SpecId -> Mono.MonoType -> S -> Result String S
+fileReserved specId stored s0 =
+    let
+        monoType : Mono.MonoType
+        monoType =
+            Mono.resolveNumberType (\_ -> False) stored
+    in
+    case notFiled specId s0 of
+        Nothing ->
+            Err "a spec of the state file was filed twice"
+
+        Just global ->
+            if Mono.specKeyMapGet (Mono.SpecKey global monoType) s0.registry.mapping /= Nothing then
+                Err "two specs of the state file are one in this run"
+
+            else
+                let
+                    ( gid, s ) =
+                        mintGlobalId global s0
+
+                    ( keyType, intern1 ) =
+                        Intern.widenSets monoType s.intern
+
+                    s1 : S
+                    s1 =
+                        withIntern intern1 s
+                in
+                Ok (newSpecNoted specId gid keyType (Mono.specKeyType monoType) { s1 | registry = rowAt specId global monoType s1.registry, indexed = filedNow specId s1.indexed })
+
+
+{-| Returns the registry with the row of a spec that had its `SpecId` before (`reserveSpec`), as
+`Registry.getOrCreateSpecIdExact` makes the row of a new spec.
+-}
+rowAt : Mono.SpecId -> Mono.Global -> Mono.MonoType -> Mono.SpecializationRegistry -> Mono.SpecializationRegistry
+rowAt specId global monoType registry =
+    { registry
+        | mapping = Mono.specKeyMapInsert (Mono.SpecKey global monoType) specId registry.mapping
+        , reverseMapping = Array.set specId (Just ( global, Mono.specKeyType monoType )) registry.reverseMapping
+        , countByGlobal = Kv.update global (\v -> Just (Maybe.withDefault 0 v + 1)) registry.countByGlobal
+    }
+
+
+{-| Returns the `Indexed` in which a spec counts as filed.
+-}
+filedNow : Mono.SpecId -> Indexed -> Indexed
+filedNow specId indexed =
+    { indexed | globals = Array.set specId Nothing indexed.globals }
+
+
+{-| Notes what the run keeps of a spec that was just created under the spec budget, beside its row in the
+registry: it is counted for its global, whose number is `gid`, and the key of its annotation-widened type
+`keyType` and the type it was filed under are recorded.
+-}
+newSpecNoted : Mono.SpecId -> Int -> Mono.MonoType -> Mono.MonoType -> S -> S
+newSpecNoted specId gid keyType filing s =
+    let
+        tally : SpecTally
+        tally =
+            Maybe.withDefault emptySpecTally (Maybe.andThen identity (Array.get gid s.specCountByGlobal))
+    in
+    recordSpecWidenedKey specId
+        (specWidenedKeyOf keyType)
+        (recordFilingType specId
+            filing
+            { s | specCountByGlobal = arraySetGrowing gid (Just { count = tally.count + 1, ids = specId :: tally.ids }) s.specCountByGlobal }
+        )
+
+
+{-| Tells whether a spec of `global` may be scheduled as the `count`th of that global under the watchdog on the
+number of a global's specs (`mono.limits.specBreadth`). It is what `withinSpecLimits` asks beside the size of
+the type.
+-}
+withinBreadth : Int -> S -> Bool
+withinBreadth count s =
+    s.env.limits.specBreadth <= 0 || count <= s.env.limits.specBreadth
 
 
 

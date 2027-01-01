@@ -17,6 +17,10 @@ module TestLogic.TestPipeline exposing
     , interfacesTypeEnv
     , localGraphToGlobalGraph
     , productionConfig
+    , runSolverForcing
+    , runSolverLeaving
+    , runSolverLeavingIn
+    , runSolverLeavingWith
     , runSolverMonoKeys
     , runSolverMonoWithLimits
     , runSolverMonoWithLimitsNoPreMono
@@ -24,6 +28,10 @@ module TestLogic.TestPipeline exposing
     , runSolverMonoWithReportNoPreMono
     , runSolverWithState
     , runSolverWithStateAndLimits
+    , runSolverWithStateIn
+    , runSolverWithStateOf
+    , Rooted
+    , runSolverOn
     , runSubstMonoWithLimits
     , runToAssigned
     , runToGlobalOpt
@@ -78,12 +86,12 @@ fails gives `Err` with a message; for canonicalization and type checking
 it carries only a count of errors, and for typed optimization nothing about
 the error. A stage that crashes is not caught.
 
-From `runToTypedOpt` on, the program is first given a _synthetic main_:
+From `runToTypedOpt` on, a program that defines no `main` is first given a _synthetic main_:
 `wrapWithMain` appends a `main` that returns
 `Html.text (Elm.Kernel.Debug.toString testValue)`. That `main` is a valid entry
 point for the typed optimizer, and it makes `testValue` reachable from the
 entry point that monomorphization starts at. A program run through these stages
-must define `testValue`, or the test run crashes. `runToCanonical`,
+must define `testValue` or a `main`, or the test run crashes. `runToCanonical`,
 `runToTypeCheck` and `runToPostSolve` do not add a `main`, and `runToReports`
 adds one only where `testValue` is defined and `main` is not.
 
@@ -154,13 +162,17 @@ import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.IR.Typed.SharedType as SharedType
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.LocalOpt.Error as MainError
 import Compiler.LocalOpt.Typed.Module as TypedOptimize
+import Compiler.Monomorphize.Solver.Engine as Engine
+import Compiler.Monomorphize.Solver.Monomorphize as MonoSolver
 import Compiler.Monomorphize.Solver.SpecState as SpecState
 import Compiler.Nitpick.PatternMatches as PatternMatches
 import Compiler.Pipeline.Steps as Steps
+import Compiler.PreMono.AssignMVarIds as AssignMVarIds
 import Compiler.PreMono.AssignMVarIdsHelpers as AssignMVarIdsHelpers
 import Compiler.PreMono.EntryPrep as EntryPrep
 import Compiler.Reporting.Doc as D
@@ -414,8 +426,8 @@ postSolveFrom { canonical, annotations, nodeTypes, nodeVars, solverState, annota
     }
 
 
-{-| Adds the synthetic `main` to `srcModule` with `wrapWithMain`, runs it
-through PostSolve, and builds its typed local graph.
+{-| Adds the synthetic `main` to `srcModule` with `wrapWithMain`, unless it defines a
+`main`, runs it through PostSolve, and builds its typed local graph.
 
 Between PostSolve and the typed optimizer it does what `Compiler.Compile`
 does at that point, through `stampLikeCompile`: it resolves the node and
@@ -430,7 +442,13 @@ Any error from the typed optimizer gives the same `Err` message.
 -}
 runToTypedOpt : Src.Module -> Result String TypedOptArtifacts
 runToTypedOpt srcModule =
-    runToPostSolve (wrapWithMain srcModule)
+    runToPostSolve
+        (if List.member "main" (valueNamesOf srcModule) then
+            srcModule
+
+         else
+            wrapWithMain srcModule
+        )
         |> Result.andThen (typedOptFrom >> Result.mapError (\_ -> "Typed optimization produced an error"))
 
 
@@ -995,41 +1013,153 @@ runSolverWithState =
 {-| `runSolverWithState` under the given watchdog `limits`.
 -}
 runSolverWithStateAndLimits : Config.SpecLimits -> { mode : Config.UnitCache, bytes : Maybe Bytes, artefact : String, definitions : Maybe Bytes } -> Src.Module -> Result String ( Mono.MonoGraph, SpecState.Output )
-runSolverWithStateAndLimits limits state srcModule =
+runSolverWithStateAndLimits limits =
+    runSolverWithStateIn (withLimits limits productionConfig)
+
+
+{-| `runSolverWithState` under the given configuration.
+-}
+runSolverWithStateIn : Config.EcoConfig -> { mode : Config.UnitCache, bytes : Maybe Bytes, artefact : String, definitions : Maybe Bytes } -> Src.Module -> Result String ( Mono.MonoGraph, SpecState.Output )
+runSolverWithStateIn =
+    runSolverWithStateOf identity
+
+
+{-| A program and the module that has its `main`.
+-}
+type alias Rooted =
+    { home : ModuleName.Canonical
+    , graph : TOpt.GlobalGraph SharedType.Var
+    }
+
+
+{-| `runSolverWithStateIn` of the program that `change` makes of the module's. The types are those of
+the module.
+-}
+runSolverWithStateOf : (Rooted -> Rooted) -> Config.EcoConfig -> { mode : Config.UnitCache, bytes : Maybe Bytes, artefact : String, definitions : Maybe Bytes } -> Src.Module -> Result String ( Mono.MonoGraph, SpecState.Output )
+runSolverWithStateOf change config state srcModule =
+    solverStagedOf change False config state srcModule
+        |> Result.andThen MonoSolver.runStaged
+        |> Result.andThen (\( g, _, dumps ) -> Result.map (\whole -> ( whole, dumps.state )) (SpecState.withAll dumps.left g))
+
+
+{-| `runSolverWithState` in a build that lets the nodes that it takes from the state file stay there
+(`SpecState.Input.leave`). Returns the graph as the engine gives it, which lacks those nodes, what was
+left, and what the run gives back about the files.
+-}
+runSolverLeaving : { mode : Config.UnitCache, bytes : Maybe Bytes, artefact : String, definitions : Maybe Bytes } -> Src.Module -> Result String { graph : Mono.MonoGraph, left : SpecState.Left, output : SpecState.Output }
+runSolverLeaving =
+    runSolverForcing 0
+
+
+{-| `runSolverLeaving` in a build that files by force a third of the specializations of the state file that it
+could leave unfiled: the third that `forced` names, from 1 to 3 (`SpecState.forcedOf`). With 0 none is.
+-}
+runSolverForcing : Int -> { mode : Config.UnitCache, bytes : Maybe Bytes, artefact : String, definitions : Maybe Bytes } -> Src.Module -> Result String { graph : Mono.MonoGraph, left : SpecState.Left, output : SpecState.Output }
+runSolverForcing forced =
+    runSolverLeavingWith forced productionConfig.mono.limits
+
+
+{-| `runSolverForcing` under the given watchdog `limits`.
+-}
+runSolverLeavingWith : Int -> Config.SpecLimits -> { mode : Config.UnitCache, bytes : Maybe Bytes, artefact : String, definitions : Maybe Bytes } -> Src.Module -> Result String { graph : Mono.MonoGraph, left : SpecState.Left, output : SpecState.Output }
+runSolverLeavingWith forced limits =
+    let
+        plain : Config.TestConfig
+        plain =
+            productionConfig.test
+    in
+    runSolverLeavingIn (withLimits limits { productionConfig | test = { plain | loopCheck = 1024 * forced } })
+
+
+{-| `runSolverLeaving` under the given configuration.
+-}
+runSolverLeavingIn : Config.EcoConfig -> { mode : Config.UnitCache, bytes : Maybe Bytes, artefact : String, definitions : Maybe Bytes } -> Src.Module -> Result String { graph : Mono.MonoGraph, left : SpecState.Left, output : SpecState.Output }
+runSolverLeavingIn config state srcModule =
+    solverStaged True config state srcModule
+        |> Result.andThen MonoSolver.runStaged
+        |> Result.map (\( g, _, dumps ) -> { graph = g, left = dumps.left, output = dumps.state })
+
+
+{-| Returns a configuration with other watchdog limits.
+-}
+withLimits : Config.SpecLimits -> Config.EcoConfig -> Config.EcoConfig
+withLimits limits config =
+    let
+        mono : Config.MonoConfig
+        mono =
+            config.mono
+    in
+    { config | mono = { mono | limits = limits } }
+
+
+{-| The stages of the solver engine for `runSolverWithState`, under `config`. `leave` is `SpecState.Input.leave`.
+-}
+solverStaged : Bool -> Config.EcoConfig -> { mode : Config.UnitCache, bytes : Maybe Bytes, artefact : String, definitions : Maybe Bytes } -> Src.Module -> Result String MonoSolver.Staged
+solverStaged =
+    solverStagedOf identity
+
+
+{-| Runs the solver on a prepared program, whose types are those of the module. Returns the whole graph and what the run
+gives back about the files.
+-}
+runSolverOn : Config.EcoConfig -> SpecState.Input -> EntryPrep.Assigned -> Src.Module -> Result String ( Mono.MonoGraph, SpecState.Output )
+runSolverOn config input assigned srcModule =
     runToTypedOpt srcModule
-        |> Result.andThen
+        |> Result.andThen (\{ canonical } -> MonoSolver.runStaged (Steps.monomorphizeStaged input config (buildGlobalTypeEnv canonical) assigned))
+        |> Result.andThen (\( g, _, dumps ) -> Result.map (\whole -> ( whole, dumps.state )) (SpecState.withAll dumps.left g))
+
+
+{-| `solverStaged` of the program that `change` makes of the module's.
+-}
+solverStagedOf : (Rooted -> Rooted) -> Bool -> Config.EcoConfig -> { mode : Config.UnitCache, bytes : Maybe Bytes, artefact : String, definitions : Maybe Bytes } -> Src.Module -> Result String MonoSolver.Staged
+solverStagedOf change leave config state srcModule =
+    runToTypedOpt srcModule
+        |> Result.map
             (\{ canonical, localGraph } ->
                 let
+                    program : Rooted
+                    program =
+                        change { home = moduleHome canonical, graph = AssignMVarIdsHelpers.decodedGraph (localGraphToGlobalGraph localGraph) }
+
                     prepared : EntryPrep.Assigned
                     prepared =
-                        Steps.prepareRoot productionConfig (moduleHome canonical) (AssignMVarIdsHelpers.decodedGraph (localGraphToGlobalGraph localGraph))
+                        Steps.prepareRoot config program.home program.graph
 
                     pre : Steps.PreMono
                     pre =
-                        Steps.preMono productionConfig prepared
+                        Steps.preMono config prepared
 
                     (TOpt.GlobalGraph nodes _ _ _) =
                         prepared.graph
 
-                    mono =
-                        productionConfig.mono
+                    besideDiffers : Dict String Int -> List String
+                    besideDiffers =
+                        if config.test.stubCheck then
+                            Steps.besideDiffers config program.home program.graph pre
+
+                        else
+                            \_ -> []
                 in
-                Steps.monomorphizeWithState
+                Steps.monomorphizeStaged
                     { mode = state.mode
                     , bytes = state.bytes
                     , identify = True
+                    , leave = leave
+                    , without = Engine.nothingWithout
                     , definitions =
                         Maybe.map
                             (\eta ->
                                 { artefact = \_ -> state.artefact
                                 , node = \g -> Data.Map.get TOpt.toComparableGlobal g nodes
                                 , eta = eta
+                                , numbering = AssignMVarIds.numbering pre.assigned.mvarState
+                                , besideDiffers = besideDiffers
                                 , bytes = state.definitions
                                 }
                             )
                             pre.etaFacts
                     }
-                    { productionConfig | mono = { mono | limits = limits } }
+                    config
                     (buildGlobalTypeEnv canonical)
                     pre.assigned
             )
@@ -1264,18 +1394,10 @@ hasMain (TOpt.LocalGraph data) =
 `testValue` and no `main`, and as it is otherwise.
 -}
 withEntryPoint : Src.Module -> Src.Module
-withEntryPoint ((Src.Module data) as srcModule) =
+withEntryPoint srcModule =
     let
         names =
-            List.map
-                (\(A.At _ (Src.Value vdata)) ->
-                    let
-                        ( _, A.At _ name ) =
-                            vdata.name
-                    in
-                    name
-                )
-                data.values
+            valueNamesOf srcModule
     in
     if List.member "testValue" names && not (List.member "main" names) then
         wrapWithMain srcModule
@@ -1652,7 +1774,8 @@ buildGlobalTypeEnv : Can.Module -> TypeEnv.GlobalTypeEnv
 buildGlobalTypeEnv canModule =
     let
         moduleTypeEnv =
-            TypeEnv.fromCanonical [] canModule
+            -- The module imports all of them, so that a specialization made for one of its functions can be its own (`MemberNames.unitModulesOf`).
+            TypeEnv.fromCanonical (List.map .home (Data.Map.values (interfacesTypeEnv Basic.testIfaces))) canModule
 
         interfaceTypeEnv =
             interfacesTypeEnv Basic.testIfaces
@@ -1660,6 +1783,21 @@ buildGlobalTypeEnv canModule =
     TypeEnv.mergeGlobalTypeEnv
         interfaceTypeEnv
         (Data.Map.singleton ModuleName.toComparableCanonical moduleTypeEnv.home moduleTypeEnv)
+
+
+{-| Returns the names of the values that a module defines at the top level.
+-}
+valueNamesOf : Src.Module -> List Name.Name
+valueNamesOf (Src.Module data) =
+    List.map
+        (\(A.At _ (Src.Value vdata)) ->
+            let
+                ( _, A.At _ name ) =
+                    vdata.name
+            in
+            name
+        )
+        data.values
 
 
 {-| Returns the module with the synthetic `main` appended to its values:
@@ -1683,21 +1821,10 @@ that already defines `main` gets a second one, so canonicalization fails.
 
 -}
 wrapWithMain : Src.Module -> Src.Module
-wrapWithMain (Src.Module data) =
+wrapWithMain ((Src.Module data) as srcModule) =
     let
-        valueNames =
-            List.map
-                (\(A.At _ (Src.Value vdata)) ->
-                    let
-                        ( _, A.At _ name ) =
-                            vdata.name
-                    in
-                    name
-                )
-                data.values
-
         testValueRef =
-            if List.member "testValue" valueNames then
+            if List.member "testValue" (valueNamesOf srcModule) then
                 varRef "testValue"
 
             else

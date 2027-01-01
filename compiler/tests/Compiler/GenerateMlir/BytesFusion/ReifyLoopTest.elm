@@ -344,7 +344,7 @@ reifyLoopIn source =
                     in
                     case findLoopCalls g.registry g.nodes of
                         [ call ] ->
-                            Ok (Maybe.map (Reify.decoderNodeToOps >> .body) (Reify.reifyDecoder (Reads.fromAll (Reads.everything 0) "key" g.registry.reverseMapping) Set.empty Scope.empty call))
+                            Ok (Maybe.map (Reify.decoderNodeToOps >> .body) (Reify.reifyDecoder (Reads.fromAll (Reads.everything 0) "global" (Registry.globals g.registry)) Set.empty Scope.empty call))
 
                         calls ->
                             Err ("expected one Bytes.Decode.loop call, found " ++ String.fromInt (List.length calls))

@@ -93,7 +93,7 @@ suite =
 -}
 noProgram : MemberNames.Program
 noProgram =
-    { nodes = Data.Map.empty, freeLocals = Array.empty, annotations = Data.Map.empty, typeEnv = Data.Map.empty }
+    { node = \_ -> Nothing, bodies = \_ -> Nothing, freeLocals = Dict.empty, annotations = Data.Map.empty, typeEnv = Data.Map.empty }
 
 
 {-| The lambda-set member of the first node's closure in the unswapped graph.
@@ -214,6 +214,7 @@ withoutHomes hashes nodes =
             , reverseMapping = Array.empty
             , countByGlobal = Kv.empty
             , lambdaPlaces = Dict.empty
+            , unfiled = Array.empty
             , unitModules = Dict.empty
             , symbols = Array.empty
             }

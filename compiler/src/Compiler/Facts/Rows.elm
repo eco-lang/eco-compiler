@@ -3,7 +3,7 @@ module Compiler.Facts.Rows exposing
     , GraphRow, LambdaRow, ChainRow, chainOf, factsFrom, Decided
     , MadeRow, madeE, madeD
     , sourceE, inlineE, optimizeE, closuresE, emitE, graphE, chainE, decidedE
-    , answersE
+    , Said(..), absorbs, answersE
     , sourceD, inlineD, optimizeD, closuresD, emitD, graphD, chainD
     , context, bySymbol
     , homeTypeHash, hashOf, originText, nullableText, taggedText, flag
@@ -43,7 +43,7 @@ lists that are in the order of the build's numbers are sorted by stable names fi
 
 # Reading
 
-@docs answersE
+@docs Said, absorbs, answersE
 @docs sourceD, inlineD, optimizeD, closuresD, emitD, graphD, chainD
 
 
@@ -81,6 +81,7 @@ import Compiler.MonoOpt.Instances as Instances
 import Compiler.MonoOpt.KnownCtorCase as KnownCtorCase
 import Compiler.MonoOpt.LambdaHome as LambdaHome
 import Compiler.MonoOpt.ListTemplate as ListTemplate
+import Compiler.Monomorphize.LambdaFacts as LambdaFacts
 import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Compiler.Monomorphize.Solver.SpecCodec as Codec exposing (Acc, bool, containerE, exprE, homeE, int, lambdaE, lst, may, memberE, paramE, specE, stampE, str, typeE)
 import Dict exposing (Dict)
@@ -530,7 +531,7 @@ homeTypeE homeType acc =
             int 0 acc
 
         Mono.Parts parts ->
-            acc |> int 1 |> lst (\part a -> a |> bool part.arrow |> bool part.declaredArrow |> lst int part.vars) (renumbered parts)
+            acc |> int 1 |> lst (\part a -> a |> bool part.arrow |> bool part.declaredArrow |> lst int part.vars) (LambdaFacts.renumbered parts)
 
 
 {-| Adds the hash of a home type.
@@ -547,7 +548,7 @@ homeTypeHash homeType h0 =
                     List.foldl StableHash.intW (h |> StableHash.stringW (flag part.arrow ++ flag part.declaredArrow) |> StableHash.intW (List.length part.vars)) part.vars
                 )
                 (StableHash.intW (List.length parts) h0)
-                (renumbered parts)
+                (LambdaFacts.renumbered parts)
 
 
 homeTypeD : Codec.Env -> BD.Decoder Mono.HomeType
@@ -564,38 +565,6 @@ homeTypeD env =
                 |> BD.map Mono.Parts
           )
         ]
-
-
-{-| Returns the parts with their type variables numbered by the parts that they are in: the variables that are in the same
-parts are in an order that is not stable, but one can stand for the other.
--}
-renumbered : List Mono.TypePart -> List { arrow : Bool, declaredArrow : Bool, vars : List Int }
-renumbered parts =
-    let
-        places : Dict Int (List Int)
-        places =
-            List.foldl
-                (\part ( i, acc ) -> ( i + 1, Set.foldl (\v -> Dict.update v (\old -> Just (i :: Maybe.withDefault [] old))) acc part.vars ))
-                ( 0, Dict.empty )
-                parts
-                |> Tuple.second
-
-        numbers : Dict Int Int
-        numbers =
-            Dict.toList places
-                |> List.sortBy Tuple.second
-                |> List.indexedMap (\i ( v, _ ) -> ( v, i ))
-                |> Dict.fromList
-    in
-    List.map
-        (\part ->
-            { arrow = part.arrow
-            , declaredArrow = part.declaredArrow
-            , vars = Set.toList part.vars |> List.filterMap (\v -> Dict.get v numbers) |> List.sort
-            }
-        )
-        parts
-
 
 
 -- ====== THE INLINER ======
@@ -786,28 +755,89 @@ memberArityE ctx ( member, n ) acc =
     acc |> memberE ctx member |> int n
 
 
-{-| Returns the entries of the two rows that say something of a member of a lambda set, each with the member and written on its own.
+{-| What an entry of a row says of a member of a lambda set, as far as the program as a whole reads it. Of three kinds of entry the tables of the whole
+program keep less than who says it and how often:
+
+  - `Carried n`: a closure with `n` parameters carries the member. The table of the arities has the set of these numbers for each member
+    (`Compiler.MonoOpt.MemberArityRun.byMemberAndGlobal`).
+  - `CopiedHomeless`: the member has a closure in this specialization and has no home in the program. Its entry in the index of the instances is then the
+    empty one, however many such closures there are and whatever their types (`Compiler.MonoOpt.AbiCloningRun.indexFrom`).
+  - `Held complete verdict`: the specialization holds the lambda of the member, with a key that says all or not, and says this of how the lambda gets
+    its home. The verdict of a member is the most cautious one that any holder has, and with `LambdaHome.Without` the member has no home whoever else
+    holds it (`Compiler.MonoOpt.LambdaHomeRun.addHolder`, `addHome`). The key of a member says all when it does so in every holder
+    (`Compiler.Monomorphize.LambdaFacts.markCompleteWith`).
+
+`Whole` is any other entry: the tables read all of it.
+
 -}
-answersE : Codec.Ctx -> Maybe ClosuresRow -> Maybe GraphRow -> List ( Int, Acc -> Acc )
+type Said
+    = Carried Int
+    | CopiedHomeless
+    | Held Bool LambdaHome.Verdict
+    | Whole
+
+
+{-| Tells whether the tables of the whole program say the same of a member with and without an entry `other`, in a program in which a specialization
+has the entry `has` of that member: one more closure with a number of parameters that is in the set already, one more closure of a member that is known
+to have no home, and one more holder, with any verdict, of a lambda that has no home because of another holder. For the last, the key of the member must
+also say all as often as before: the other holder's key says all, or the key of the one that is there does not.
+
+It never holds for `Whole`.
+
+-}
+absorbs : Said -> Said -> Bool
+absorbs has other =
+    case ( has, other ) of
+        ( Carried a, Carried b ) ->
+            a == b
+
+        ( CopiedHomeless, CopiedHomeless ) ->
+            True
+
+        ( Held complete LambdaHome.Without, Held alsoComplete _ ) ->
+            alsoComplete || not complete
+
+        _ ->
+            False
+
+
+{-| Returns the entries of the two rows that say something of a member of a lambda set, each with the member, what it is to the program as a whole, and
+written on its own.
+-}
+answersE : Codec.Ctx -> Maybe ClosuresRow -> Maybe GraphRow -> List ( Int, Said, Acc -> Acc )
 answersE ctx maybeClosures maybeGraph =
     let
-        entries : (a -> Int) -> Int -> (a -> Acc -> Acc) -> List a -> List ( Int, Acc -> Acc )
-        entries memberOf kind write =
-            List.map (\item -> ( memberOf item, int kind >> write item ))
+        entries : (a -> Int) -> (a -> Said) -> Int -> (a -> Acc -> Acc) -> List a -> List ( Int, Said, Acc -> Acc )
+        entries memberOf saidOf kind write =
+            List.map (\item -> ( memberOf item, saidOf item, int kind >> write item ))
+
+        whole : a -> Said
+        whole _ =
+            Whole
     in
     (case maybeClosures of
         Just row ->
-            entries Tuple.first 0 (homedE ctx) row.instances.homed
-                ++ entries .member 1 (copyE ctx) row.instances.copies
-                ++ entries Tuple.first 2 (adoptedE ctx) row.instances.adopted
-                ++ entries Tuple.first 3 (memberArityE ctx) row.closures
+            entries Tuple.first whole 0 (homedE ctx) row.instances.homed
+                ++ entries .member
+                    (\copy ->
+                        if copy.homeless then
+                            CopiedHomeless
+
+                        else
+                            Whole
+                    )
+                    1
+                    (copyE ctx)
+                    row.instances.copies
+                ++ entries Tuple.first whole 2 (adoptedE ctx) row.instances.adopted
+                ++ entries Tuple.first (Tuple.second >> Carried) 3 (memberArityE ctx) row.closures
 
         Nothing ->
             []
     )
         ++ (case maybeGraph of
                 Just row ->
-                    entries .member 4 (lambdaRowE ctx) row.lambdas
+                    entries .member (\lambda -> Held lambda.complete lambda.verdict) 4 (lambdaRowE ctx) row.lambdas
 
                 Nothing ->
                     []

@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 
+from small_edits_common import fell_back
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 NUMBERS = ["9007199254740993", "-9007199254740993", "9223372036854775807"]
 ELM_JSON = """{
@@ -67,9 +69,11 @@ def main():
             with open(os.path.join(folder, "src", "A.elm"), "w", encoding="utf-8") as f:
                 f.write(text)
             made = f"o{build}.{kind}"
-            run = subprocess.run([os.path.abspath(args.eco), "make", "src/A.elm", "--optimize", f"--output={made}", *packages], cwd=folder, env=env, capture_output=True, text=True, timeout=300)
+            run = subprocess.run([os.path.abspath(args.eco), "make", "src/A.elm", "--optimize", "--stats", f"--output={made}", *packages], cwd=folder, env=env, capture_output=True, text=True, timeout=300)
             if run.returncode != 0:
                 sys.exit(f"warm-int-literal: {kind}, build {build + 1} failed\n{run.stdout}{run.stderr}")
+            if fell_back(run.stdout + run.stderr):
+                sys.exit(f"warm-int-literal: {kind}, build {build + 1} did not use the stored state file to the end: {fell_back(run.stdout + run.stderr)}")
             with open(os.path.join(folder, made), "rb") as f:
                 outputs.append(f.read())
         wrong = [f"build {i + 1} lacks {n}" for i, o in enumerate(outputs) for n in wanted if n.encode() not in o]

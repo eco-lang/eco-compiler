@@ -96,6 +96,7 @@ functions of `Utils.Main`, which take them but do not use them.
 import Builder.BackgroundWriter as BW
 import Builder.Deps.Registry as Registry
 import Builder.Deps.Solver as Solver
+import Builder.Deps.TypedArtifacts as TypedArtifacts exposing (Fingerprint, fingerprintDecoder, fingerprintEncoder, toComparableFingerprint)
 import Builder.Deps.Website as Website
 import Builder.Elm.Outline as Outline
 import Builder.File as File
@@ -489,7 +490,7 @@ hashTypedObjects locals (Details detailsData) =
         |> Task.andThen
             (\cache ->
                 Utils.dictTraverseWithKey
-                    (\pkg vsn -> File.hashFile (Stuff.typedPackageArtifacts cache pkg vsn))
+                    (\pkg vsn -> File.hashPart TypedArtifacts.programHash (Stuff.typedPackageArtifacts cache pkg vsn))
                     detailsData.deps
             )
         |> Task.map (Dict.foldl (\_ hash acc -> Maybe.map2 (++) acc hash) (Just ""))
@@ -497,7 +498,7 @@ hashTypedObjects locals (Details detailsData) =
 
 {-| Returns the typed object graph and type environment of one package, or the
 path of its `typed-artifacts.dat` if that file is missing or cannot be decoded.
-The file also holds fingerprints and interfaces, which are dropped here.
+The file also holds fingerprints and interfaces, which are not read here.
 -}
 loadSinglePackageTypedArtifacts : Stuff.PackageCache -> Pkg.Name -> V.Version -> Task Never (Result FilePath PackageTypedArtifacts)
 loadSinglePackageTypedArtifacts cache pkg vsn =
@@ -506,7 +507,7 @@ loadSinglePackageTypedArtifacts cache pkg vsn =
         path =
             Stuff.typedPackageArtifacts cache pkg vsn
     in
-    File.readBinaryHashed sharedTypedArtifactsDecoder path
+    File.readBinaryHashed TypedArtifacts.programHash sharedTypedArtifactsDecoder path
         |> Task.map (Maybe.map (\( hash, arts ) -> withHash hash arts) >> Result.fromMaybe path)
 
 
@@ -515,7 +516,7 @@ loadSinglePackageTypedArtifacts cache pkg vsn =
 
 
 {-| The typed object graph and global type environment of a set of packages. `hash` is the
-hashes of the files they were read from, one after the other in the order of the
+hashes of what they were read from (`TypedArtifacts.programHash`), one after the other in the order of the
 packages' names. The graph has its repeated types marked as shared.
 -}
 type alias PackageTypedArtifacts =
@@ -1592,7 +1593,7 @@ rebuilds them.
 checkArtifactCache : VerifyDepContext -> Task Never Dep
 checkArtifactCache ctx =
     if ctx.needsTypedOpt then
-        File.readBinaryOfVersion typedArtifactsOfOtherVersion typedArtifactCacheDecoder (Stuff.typedPackageArtifacts ctx.cache ctx.pkg ctx.vsn)
+        File.readBinaryOfVersion TypedArtifacts.ofOtherVersion TypedArtifacts.decoder (Stuff.typedPackageArtifacts ctx.cache ctx.pkg ctx.vsn)
             |> Task.andThen (handleTypedArtifactCache ctx)
 
     else
@@ -1624,15 +1625,15 @@ fingerprints already listed. The object graph in the returned `Artifacts` is
 empty, because the typed path loads typed objects with `loadTypedObjects`
 instead.
 -}
-handleTypedArtifactCache : VerifyDepContext -> Maybe TypedArtifactCache -> Task Never Dep
+handleTypedArtifactCache : VerifyDepContext -> Maybe TypedArtifacts.Artifacts -> Task Never Dep
 handleTypedArtifactCache ctx maybeCache =
     case maybeCache of
         Nothing ->
             build ctx.key ctx.cache ctx.depsMVar ctx.pkg ctx.details ctx.fingerprint EverySet.empty ctx.needsTypedOpt ctx.showPackageErrors
 
-        Just (TypedArtifactCache fingerprints ifaces _ _) ->
+        Just { fingerprints, interfaces } ->
             if EverySet.member toComparableFingerprint ctx.fingerprint fingerprints then
-                Task.map (\_ -> Ok (Artifacts ifaces Opt.empty)) (Reporting.report ctx.key Reporting.DBuilt)
+                Task.map (\_ -> Ok (Artifacts interfaces Opt.empty)) (Reporting.report ctx.key Reporting.DBuilt)
 
             else
                 build ctx.key ctx.cache ctx.depsMVar ctx.pkg ctx.details ctx.fingerprint fingerprints ctx.needsTypedOpt ctx.showPackageErrors
@@ -1680,37 +1681,6 @@ already listed, while the artifacts are those of the last build.
 -}
 type ArtifactCache
     = ArtifactCache (EverySet (List ( ( String, String ), ( Int, Int, Int ) )) Fingerprint) Artifacts
-
-
-{-| The contents of a package's `typed-artifacts.dat`: the fingerprints the
-stored artifacts may be reused for, as in `ArtifactCache`, the interfaces, the
-typed object graph and the global type environment. It has fingerprints and
-interfaces of its own because building a package for the typed path does not
-write `artifacts.dat`.
--}
-type TypedArtifactCache
-    = TypedArtifactCache (EverySet (List ( ( String, String ), ( Int, Int, Int ) )) Fingerprint) (Dict ModuleName.Raw I.DependencyInterface) (TOpt.GlobalGraph Name) TypeEnv.GlobalTypeEnv
-
-
-{-| The exact version of each of a package's direct dependencies, as one build of
-the package was compiled against them. Cached artifacts are reused only for a
-fingerprint they record.
--}
-type alias Fingerprint =
-    Dict Pkg.Name V.Version
-
-
-{-| Returns a comparable form of a fingerprint, for keeping fingerprints in a
-set.
--}
-toComparableFingerprint : Fingerprint -> List ( ( String, String ), ( Int, Int, Int ) )
-toComparableFingerprint fingerprint =
-    Dict.toList fingerprint
-        |> List.map (Tuple.mapSecond V.toComparable)
-
-
-
--- ====== BUILD ======
 
 
 {-| What building one package needs. `fingerprint` is the set of dependency
@@ -1971,9 +1941,9 @@ writePackageArtifacts ctx exposedDict docsStatus resultDict =
                                 Stuff.typedPackageArtifacts ctx.cache ctx.pkg ctx.vsn
                         in
                         ( Artifacts ifaces Opt.empty
-                        , File.writeBinary typedArtifactCacheEncoder
+                        , File.writeBinary TypedArtifacts.encoder
                             typedPath
-                            (TypedArtifactCache fingerprints ifaces typedGraph typeEnv)
+                            { fingerprints = fingerprints, interfaces = ifaces, graph = typedGraph, typeEnv = typeEnv }
                         )
 
                     else
@@ -2977,51 +2947,16 @@ artifactsOfOtherVersion =
         Bytes.Decode.unsignedInt8
 
 
-{-| Encodes the contents of `typed-artifacts.dat`.
--}
-typedArtifactCacheEncoder : TypedArtifactCache -> Bytes.Encode.Encoder
-typedArtifactCacheEncoder (TypedArtifactCache fingerprints ifaces typedGraph typeEnv) =
-    Bytes.Encode.sequence
-        [ BE.everySet fingerprintEncoder fingerprints
-        , BE.stdDict ModuleName.rawEncoder I.dependencyInterfaceEncoder ifaces
-        , TOpt.globalGraphEncoder typedGraph
-        , TypeEnv.globalTypeEnvEncoder typeEnv
-        ]
-
-
-{-| A decoder for the contents of `typed-artifacts.dat`.
--}
-typedArtifactCacheDecoder : Bytes.Decode.Decoder TypedArtifactCache
-typedArtifactCacheDecoder =
-    Bytes.Decode.map4 TypedArtifactCache
-        (BD.everySet toComparableFingerprint fingerprintDecoder)
-        (BD.stdDict ModuleName.rawDecoder I.dependencyInterfaceDecoder)
-        TOpt.globalGraphDecoder
-        TypeEnv.globalTypeEnvDecoder
-
-
-{-| A decoder that tells whether another version of the compiler wrote a
-`typed-artifacts.dat`, from the version that its typed graph begins with.
--}
-typedArtifactsOfOtherVersion : Bytes.Decode.Decoder Bool
-typedArtifactsOfOtherVersion =
-    Bytes.Decode.map3 (\_ _ typedGraph -> typedGraph /= TOpt.typedGraphFormatVersion)
-        (BD.everySet toComparableFingerprint fingerprintDecoder)
-        (BD.stdDict ModuleName.rawDecoder I.dependencyInterfaceDecoder)
-        Bytes.Decode.unsignedInt8
-
-
 {-| A decoder for the typed graph and type environment in `typed-artifacts.dat`, with
-the graph's repeated types marked as shared. The fingerprints and interfaces before
-them are read and dropped, and the hash is left empty.
+the graph's repeated types marked as shared. The hash is left empty.
 -}
 sharedTypedArtifactsDecoder : Bytes.Decode.Decoder PackageTypedArtifacts
 sharedTypedArtifactsDecoder =
-    Bytes.Decode.map4 (\_ _ typedGraph typeEnv -> { typedGraph = typedGraph, typeEnv = typeEnv, hash = "" })
-        (BD.everySet toComparableFingerprint fingerprintDecoder)
-        (BD.stdDict ModuleName.rawDecoder I.dependencyInterfaceDecoder)
-        (TOpt.globalGraphDecoderWith TypeTable.sharedDecoder)
-        TypeEnv.globalTypeEnvDecoder
+    TypedArtifacts.programDecoder
+        (Bytes.Decode.map2 (\typedGraph typeEnv -> { typedGraph = typedGraph, typeEnv = typeEnv, hash = "" })
+            (TOpt.globalGraphDecoderWith TypeTable.sharedDecoder)
+            TypeEnv.globalTypeEnvDecoder
+        )
 
 
 {-| A decoder for the map from package name to the MVar of its verification
@@ -3371,20 +3306,6 @@ extrasDecoder =
     Bytes.Decode.map2 Extras
         interfacesDecoder
         Opt.globalGraphDecoder
-
-
-{-| Encodes a fingerprint.
--}
-fingerprintEncoder : Fingerprint -> Bytes.Encode.Encoder
-fingerprintEncoder =
-    BE.stdDict Pkg.nameEncoder V.versionEncoder
-
-
-{-| A decoder for a fingerprint.
--}
-fingerprintDecoder : Bytes.Decode.Decoder Fingerprint
-fingerprintDecoder =
-    BD.stdDict Pkg.nameDecoder V.versionDecoder
 
 
 {-| Encodes whether docs are needed.

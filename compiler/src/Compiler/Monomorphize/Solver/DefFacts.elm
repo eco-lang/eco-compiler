@@ -1,10 +1,10 @@
 module Compiler.Monomorphize.Solver.DefFacts exposing
-    ( Source, moduleKey
+    ( Source, Before, moduleKey
     , Settled, settle
     , encode
     , linesOf
-    , differences
-    , guards
+    , Beside, Targets, withTargets, Lambda, noneBeside, afterFor, told, readsOf, ModuleRow, rowsOf, lambdasIn, afterIn, besideDiffers
+    , differences, guards
     )
 
 {-| The definitions file of an entry point: for each module of the last build,
@@ -43,7 +43,7 @@ A change of a position or a comment changes the artefact: the module is computed
 anew, with the same results, so the entries of the modules that import it and the
 records of its specs still hold.
 
-@docs Source, moduleKey
+@docs Source, Before, moduleKey
 
 
 # Settling a program
@@ -54,6 +54,11 @@ records of its specs still hold.
 # The file
 
 @docs encode
+
+
+# What follows from the bodies
+
+@docs Beside, Targets, withTargets, Lambda, noneBeside, afterFor, told, readsOf, ModuleRow, rowsOf, lambdasIn, afterIn, besideDiffers
 
 
 # For another hash
@@ -69,20 +74,26 @@ records of its specs still hold.
 
 import Array exposing (Array)
 import Bytes exposing (Bytes)
-import Bytes.Decode as BD
 import Bytes.Encode as BE
 import Compiler.Core.StableHash as SH
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Typed.BodyHash as BodyHash
+import Compiler.IR.Typed.FreeLocals as FreeLocals
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.IR.Typed.Stub as Stub
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (S)
 import Compiler.Monomorphize.Solver.LssInfer as LssInfer
 import Compiler.Monomorphize.Solver.MonoKeys as MonoKeys
 import Compiler.Monomorphize.Solver.ReadSet as ReadSet
 import Compiler.Monomorphize.Solver.SpecCodec as Codec exposing (Row, Val(..))
+import Compiler.Monomorphize.Solver.SpecDecode as Decode
+import Compiler.PreMono.AssignMVarIds as AssignMVarIds
+import Compiler.PreMono.EtaExpand as EtaExpand
+import Data.Map as DMap
 import Dict exposing (Dict)
+import Fast as BD
 import Utils.Bytes.Encode as UE
 
 
@@ -96,10 +107,20 @@ but before the pre-mono passes; what the η-expansion reads of a global
 (`EtaExpand.runWithFacts`); and the file of the last build.
 -}
 type alias Source =
-    { artefact : String -> String
-    , node : TOpt.Global -> Maybe (TOpt.Node TypeIds.MVarId)
-    , eta : TOpt.Global -> List Int
-    , bytes : Maybe Bytes
+    Before
+        { artefact : String -> String
+        , numbering : AssignMVarIds.Numbering
+        , besideDiffers : Dict String Int -> List String
+        , bytes : Maybe Bytes
+        }
+
+
+{-| The program before the passes, and what the η-expansion read of a global.
+-}
+type alias Before a =
+    { a
+        | node : TOpt.Global -> Maybe (TOpt.Node TypeIds.MVarId)
+        , eta : TOpt.Global -> List Int
     }
 
 
@@ -129,7 +150,64 @@ type alias Module =
     , foreign : List TOpt.Global
     , seen : ( Int, Int )
     , defs : List Def
+    , beside : Beside
+    , targets : List Targets
     }
+
+
+{-| What the records of the state file of the same build need of the body of a definition, beside its hash: for the
+`target` facts of a record (`ReadSet.addLogged`), the hashes of the annotations of their globals, in their order.
+
+They hold as long as the module is not computed anew and the artefacts of the globals' modules are the
+same: then the ids in all that is hashed are the same.
+
+-}
+type alias Targets =
+    { name : String
+    , globals : List TOpt.Global
+    , annotations : List ( Int, Int )
+    }
+
+
+{-| What follows from the bodies of a module after the passes that run before the
+monomorphizer, and is asked for of modules whose bodies nothing else needs.
+
+  - `after`: the number of parameters that the η-expansion predicts for each definition of which the stub
+    does not say it (`EtaExpand.unsaid`). The passes read this one of other modules.
+  - `parameters`: the number that a definition has after the passes, where it is not the predicted one. The solver reads
+    this one. The prediction is made before any body is rewritten. A call in a body can be one with all arguments then, and too much work to
+    repeat, and a partial application once its callee has one parameter more.
+  - `lambdas`: the lambdas, in the order of their numbers within the module.
+
+The passes read of other modules what `seen` covers, so it holds for this too. `seen` has the
+signatures in it, which only the solver knows; `reads` has nothing but what the passes read
+(`readsOf`), so that it can be compared before the solver starts.
+
+-}
+type alias Beside =
+    { reads : ( Int, Int )
+    , after : List ( String, Int )
+    , parameters : List ( String, Int )
+    , lambdas : List Lambda
+    }
+
+
+{-| A lambda of a module: its number within the module (`AssignMVarIds.Numbering`), its place
+(`FreeLocals.lambdaHolders`) without the name of the module, and its free locals
+(`FreeLocals.lambdaTable`).
+-}
+type alias Lambda =
+    { number : Int
+    , place : String
+    , free : List String
+    }
+
+
+{-| What a module without bodies has.
+-}
+noneBeside : Beside
+noneBeside =
+    { reads = ( 0, 0 ), after = [], parameters = [], lambdas = [] }
 
 
 {-| A definition: the hash of its interface, of its signature, and of its static
@@ -179,6 +257,7 @@ type alias Settled =
     , header : String
     , computed : List String
     , changed : Bool
+    , unread : Bool -- there was a file, and it cannot be read
     , table : ReadSet.Table
     }
 
@@ -222,10 +301,13 @@ settle source s0 =
         header =
             headerOf s0
 
+        parsed : Maybe File
+        parsed =
+            Maybe.andThen parse source.bytes
+
         file : Maybe File
         file =
-            source.bytes
-                |> Maybe.andThen parse
+            parsed
                 |> Maybe.andThen
                     (\f ->
                         if f.header == header then
@@ -269,8 +351,19 @@ settle source s0 =
             , vals = vals
             }
 
+        ( targets, sTargets ) =
+            storedTargets env settledAll settledAll.s
+
         done : State
         done =
+            { settledAll | s = sTargets }
+
+        table : ReadSet.Table
+        table =
+            settledAll.t
+
+        settledAll : State
+        settledAll =
             List.foldl (settleModule env)
                 { s = s2, t = table0, progress = Dict.empty, interfaces = Dict.empty, computed = [], cyclic = Dict.empty }
                 (Dict.keys globals)
@@ -292,10 +385,84 @@ settle source s0 =
       , header = header
       , computed = List.reverse done.computed
       , changed = not (List.isEmpty done.computed) || Dict.size env.stored /= List.length modules
-      , table = done.t
+      , unread = source.bytes /= Nothing && parsed == Nothing
+      , table = { table | targets = targets }
       }
     , { s = done.s, keys = done.t.keys } |> withKeys
     )
+
+
+{-| The file's entries for `ReadSet.Table.targets` that hold. The module of an entry that does not hold any more is
+decoded, since the records that need it are still looked at.
+-}
+storedTargets : Env -> State -> S -> ( Dict String (List ( Int, Int )), S )
+storedTargets env st s0 =
+    let
+        computed : Dict String ()
+        computed =
+            List.foldl (\key -> Dict.insert key ()) Dict.empty st.computed
+
+        isSame : TOpt.Global -> Bool
+        isSame g =
+            case Dict.get (homeOf g) env.stored of
+                Just stored ->
+                    stored.mod.artefact /= "" && stored.mod.artefact == env.source.artefact (homeOf g)
+
+                Nothing ->
+                    False
+
+        add : ModuleName.Canonical -> Targets -> ( Dict String (List ( Int, Int )), S ) -> ( Dict String (List ( Int, Int )), S )
+        add home row ( acc, s ) =
+            if List.all isSame row.globals then
+                ( Dict.insert (ReadSet.targetsKey (TOpt.Global home row.name) row.globals) row.annotations acc, s )
+
+            else
+                ( acc, Engine.withModuleOf (Mono.Global home row.name) s )
+    in
+    Dict.foldl
+        (\key stored acc ->
+            if Dict.member key computed || not (Dict.member key env.globals) then
+                acc
+
+            else
+                List.foldl (add stored.mod.home) acc stored.mod.targets
+        )
+        ( Dict.empty, s0 )
+        env.stored
+
+
+{-| The settled definitions with the entries of `table.targets` that the records of the state file need: `needed` has the definition and
+the globals of each. Says whether the file would be another.
+-}
+withTargets : List ( TOpt.Global, List TOpt.Global ) -> ReadSet.Table -> Settled -> Settled
+withTargets needed table settled =
+    let
+        byModule : Dict String (Dict String Targets)
+        byModule =
+            List.foldl
+                (\( (TOpt.Global _ name) as g, globals ) acc ->
+                    let
+                        key : String
+                        key =
+                            ReadSet.targetsKey g globals
+                    in
+                    case Dict.get key table.targets of
+                        Just annotations ->
+                            Dict.update (homeOf g)
+                                (\old -> Just (Dict.insert key { name = name, globals = globals, annotations = annotations } (Maybe.withDefault Dict.empty old)))
+                                acc
+
+                        Nothing ->
+                            acc
+                )
+                Dict.empty
+                needed
+
+        modules : List Module
+        modules =
+            List.map (\m -> { m | targets = Dict.values (Maybe.withDefault Dict.empty (Dict.get (moduleKey m.home) byModule)) }) settled.modules
+    in
+    { settled | modules = modules, changed = settled.changed || List.map .targets modules /= List.map .targets settled.modules }
 
 
 withKeys : { s : S, keys : Engine.MonoKeys } -> S
@@ -325,7 +492,7 @@ headerOf s =
                 SH.initW
                 s.env.kernelAliasArities
     in
-    String.join " " [ "definitions 1", moduleKey s.env.currentModule, MonoKeys.showKey (SH.finishW aliases) ]
+    String.join " " [ "definitions 4", moduleKey s.env.currentModule, MonoKeys.showKey (SH.finishW aliases) ]
 
 
 {-| Every global with a node or an annotation, by module, in the order of their
@@ -513,8 +680,17 @@ install ( g, maybeSig ) s0 =
 modules it names.
 -}
 compute : Env -> String -> String -> List TOpt.Global -> State -> State
-compute env key artefact globals st0 =
+compute env0 key artefact globals stGiven =
     let
+        -- The bodies of the module are read from here on.
+        st0 : State
+        st0 =
+            { stGiven | s = List.foldl Engine.withBodyOf stGiven.s globals }
+
+        env : Env
+        env =
+            { env0 | source = sourceAt st0.s env0.source }
+
         ( hashedRev, aliases1 ) =
             List.foldl
                 (\g ( acc, aliases ) ->
@@ -606,8 +782,333 @@ compute env key artefact globals st0 =
         , foreign = foreign
         , seen = seen
         , defs = List.reverse defsRev
+        , beside = besideOf env.source s2 key foreign globals
+        , targets = []
         }
         st2
+
+
+{-| Takes from the bodies of a module what the file keeps of them.
+-}
+besideOf : Source -> S -> String -> List TOpt.Global -> List TOpt.Global -> Beside
+besideOf source s key foreign globals =
+    let
+        nodes : DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId)
+        nodes =
+            List.foldl
+                (\g acc ->
+                    case Engine.nodeOf g s.env of
+                        Just node ->
+                            DMap.insert TOpt.toComparableGlobal g node acc
+
+                        Nothing ->
+                            acc
+                )
+                DMap.empty
+                globals
+
+        free : Dict Int (List String)
+        free =
+            FreeLocals.lambdaTable nodes
+    in
+    { reads = readsOf source foreign
+    , after =
+        afterFor source globals
+    , parameters = parametersFor source s globals
+    , lambdas =
+        Dict.foldr
+            (\id place acc ->
+                { number = id // source.numbering.step
+                , place = String.dropLeft (String.length key + 1) place
+                , free = Maybe.withDefault [] (Dict.get id free)
+                }
+                    :: acc
+            )
+            []
+            (FreeLocals.lambdaHolders nodes)
+    }
+
+
+{-| The number of parameters after the passes of each definition of a module that does not have the predicted number, given the
+globals of the module. The solver has the bodies of the module.
+-}
+parametersFor : Before a -> S -> List TOpt.Global -> List ( String, Int )
+parametersFor source s globals =
+    globals
+        |> List.concatMap
+            (\((TOpt.Global home _) as g) ->
+                source.node g |> Maybe.map (Stub.shapeOf home >> EtaExpand.functionsOf g) |> Maybe.withDefault []
+            )
+        |> List.filterMap
+            (\( (TOpt.Global _ name) as g, _, callee ) ->
+                let
+                    real : Int
+                    real =
+                        LssInfer.declaredArityOf g s
+                in
+                -- The solver counts a definition without parameters as one with one.
+                if real == max 1 (predicted source g callee.arity) then
+                    Nothing
+
+                else
+                    Just ( name, real )
+            )
+
+
+{-| The number of parameters that the solver is told of a definition without its body, given what the file has of its module in
+`Beside.parameters`, by name: no entry there means that it is the predicted number. `written` is the number that the body is written with.
+-}
+told : { a | eta : TOpt.Global -> List Int } -> Dict String Int -> TOpt.Global -> Int -> Int
+told source parameters ((TOpt.Global _ name) as g) written =
+    Dict.get name parameters |> Maybe.withDefault (predicted source g written)
+
+
+{-| The number of parameters that the η-expansion predicts for a definition that is written with `written`.
+-}
+predicted : { a | eta : TOpt.Global -> List Int } -> TOpt.Global -> Int -> Int
+predicted source g written =
+    source.eta g |> List.drop 1 |> List.head |> Maybe.withDefault written
+
+
+{-| The number of parameters that the η-expansion predicts for each definition of a module of which its stub does not
+say it, given the globals of the module.
+-}
+afterFor : Before a -> List TOpt.Global -> List ( String, Int )
+afterFor source globals =
+    globals
+        |> List.concatMap
+            (\((TOpt.Global home _) as g) ->
+                source.node g |> Maybe.map (Stub.shapeOf home >> EtaExpand.unsaid g) |> Maybe.withDefault []
+            )
+        |> List.filterMap
+            (\((TOpt.Global _ name) as g) ->
+                source.eta g |> List.drop 1 |> List.head |> Maybe.map (Tuple.pair name)
+            )
+
+
+{-| The hash of what the passes read of `globals` while they rewrite a body that names them.
+-}
+readsOf : Before a -> List TOpt.Global -> ( Int, Int )
+readsOf source globals =
+    List.foldl
+        (\g h -> passesReadW source g (SH.stringW (BodyHash.globalName g) h))
+        SH.initW
+        globals
+        |> SH.finishW
+
+
+{-| What a build needs of a module to leave its bodies alone in the passes: the artefact that the file's
+facts were made from, the globals of other modules that its bodies name, and what follows from its
+bodies.
+-}
+type alias ModuleRow =
+    { home : ModuleName.Canonical
+    , artefact : String
+    , foreign : List TOpt.Global
+    , beside : Beside
+    }
+
+
+{-| Returns what a definitions file has for the passes, by module; nothing for bytes that are no such file.
+A module that was in a circle of modules has an empty artefact.
+-}
+rowsOf : Bytes -> Dict String ModuleRow
+rowsOf bytes =
+    case parse bytes of
+        Just file ->
+            List.foldl
+                (\{ mod } -> Dict.insert (moduleKey mod.home) { home = mod.home, artefact = mod.artefact, foreign = mod.foreign, beside = mod.beside })
+                Dict.empty
+                file.modules
+
+        Nothing ->
+            Dict.empty
+
+
+{-| What the passes read of a global that a body names: what the η-expansion did, and where the
+chain of references from it leads.
+-}
+passesReadW : Before a -> TOpt.Global -> SH.Wide -> SH.Wide
+passesReadW source g h =
+    List.foldl SH.intW h (source.eta g)
+        |> aliasW source 1000 g
+
+
+{-| Returns the places and the free locals of all lambdas of some modules, by their ids in
+this build.
+-}
+lambdasIn : AssignMVarIds.Numbering -> List { a | home : ModuleName.Canonical, beside : Beside } -> { places : Dict Int String, free : Dict Int (List String) }
+lambdasIn { step, modules } settled =
+    List.foldl
+        (\m acc0 ->
+            let
+                key : String
+                key =
+                    moduleKey m.home
+            in
+            case Dict.get (ModuleName.toComparableCanonical m.home) modules of
+                Just number ->
+                    List.foldl
+                        (\lambda acc ->
+                            let
+                                id : Int
+                                id =
+                                    lambda.number * step + number
+                            in
+                            { places = Dict.insert id (key ++ "." ++ lambda.place) acc.places, free = Dict.insert id lambda.free acc.free }
+                        )
+                        acc0
+                        m.beside.lambdas
+
+                Nothing ->
+                    acc0
+        )
+        { places = Dict.empty, free = Dict.empty }
+        settled
+
+
+{-| Returns the number of parameters that is predicted for a definition, for those of which
+its stub does not say it.
+-}
+afterIn : Settled -> Dict String Int
+afterIn settled =
+    List.foldl
+        (\m acc -> List.foldl (\( name, after ) -> Dict.insert (moduleKey m.home ++ "." ++ name) after) acc m.beside.after)
+        Dict.empty
+        settled.modules
+
+
+{-| How the file's rows about bodies differ from what the bodies of this program say
+(`test.stubCheck`): `wrong` has the tables that are not the same. `compared` counts the rows that an earlier build stored, which are those of the
+modules that were not computed anew: the modules, their lambdas, the numbers of parameters after expansion, the definitions
+whose number for the solver follows from the file, and the entries of `targets` that hold.
+-}
+besideDiffers : Source -> S -> Settled -> { wrong : List String, compared : List ( String, Int ) }
+besideDiffers source s settled =
+    let
+        stored : List Module
+        stored =
+            List.filter (\m -> not (Dict.member (moduleKey m.home) anew)) settled.modules
+
+        anew : Dict String ()
+        anew =
+            List.foldl (\key -> Dict.insert key ()) Dict.empty settled.computed
+
+        total : (Module -> Int) -> Int
+        total size =
+            List.foldl (\m n -> size m + n) 0 stored
+
+        -- The functions of a module's definitions, with their numbers of parameters.
+        functionsIn : Module -> List ( TOpt.Global, Int )
+        functionsIn m =
+            List.filterMap (.name >> TOpt.Global m.home >> (\g -> source.node g |> Maybe.map (Stub.shapeOf m.home >> EtaExpand.functionsOf g))) m.defs
+                |> List.concat
+                |> List.map (\( g, _, callee ) -> ( g, callee.arity ))
+
+        lambdas : { places : Dict Int String, free : Dict Int (List String) }
+        lambdas =
+            lambdasIn source.numbering settled.modules
+
+        after : Dict String Int
+        after =
+            afterIn settled
+
+        -- What the solver would be told of each definition, and what it has with the body.
+        toldWrong : List TOpt.Global
+        toldWrong =
+            settled.modules
+                |> List.concatMap
+                    (\m ->
+                        let
+                            numbers : Dict String Int
+                            numbers =
+                                Dict.fromList m.beside.parameters
+                        in
+                        functionsIn m
+                            |> List.filter (\( g, arity ) -> max 1 (told source numbers g arity) /= LssInfer.declaredArityOf g s)
+                            |> List.map Tuple.first
+                    )
+
+        -- By the module's name and the definition's.
+        parameters : List ( String, List ( String, Int ) )
+        parameters =
+            List.map (\m -> ( moduleKey m.home, m.beside.parameters )) settled.modules
+
+        wantedParameters : List ( String, List ( String, Int ) )
+        wantedParameters =
+            List.map (\m -> ( moduleKey m.home, parametersFor source s (List.map (.name >> TOpt.Global m.home) m.defs) )) settled.modules
+
+        wantedAfter : Dict String Int
+        wantedAfter =
+            Engine.nodeGlobals s.env
+                |> List.concatMap
+                    (\((TOpt.Global home _) as g) ->
+                        source.node g |> Maybe.map (Stub.shapeOf home >> EtaExpand.unsaid g) |> Maybe.withDefault []
+                    )
+                |> List.filterMap (\g -> source.eta g |> List.drop 1 |> List.head |> Maybe.map (Tuple.pair (BodyHash.globalName g)))
+                |> Dict.fromList
+
+        -- The entries that hold, from the bodies.
+        wantedTargets : Dict String (List ( Int, Int ))
+        wantedTargets =
+            let
+                ( reader, table0 ) =
+                    ReadSet.reader Nothing s
+            in
+            List.concatMap (\m -> List.map (\row -> ( TOpt.Global m.home row.name, row.globals )) m.targets) settled.modules
+                |> List.filter (\( g, globals ) -> Dict.member (ReadSet.targetsKey g globals) settled.table.targets)
+                |> List.foldl (\( g, globals ) t -> Tuple.second (ReadSet.targetAnnotations reader g globals t)) table0
+                |> .targets
+
+        differs : String -> Dict comparable a -> Dict comparable a -> List String
+        differs what file bodies =
+            if file == bodies then
+                []
+
+            else
+                [ what ]
+    in
+    { wrong =
+            List.concat
+                [ differs "the places of the lambdas" lambdas.places s.env.lambdaHolders
+                , if s.env.lss.enabled then
+                    differs "the free locals of the lambdas" lambdas.free s.env.lambdaFreeLocals
+
+                  else
+                    []
+                , differs "the parameters after expansion" after wantedAfter
+                , if parameters == wantedParameters && List.isEmpty toldWrong then
+                    []
+
+                  else
+                    [ "the parameters after the passes" ]
+                , differs "the annotations of targets" settled.table.targets wantedTargets
+                , source.besideDiffers after
+                ]
+    , compared =
+        [ ( "checkedModules", List.length stored )
+        , ( "checkedLambdas", total (.beside >> .lambdas >> List.length) )
+        , ( "checkedAfter", total (.beside >> .after >> List.length) )
+        , ( "checkedNumbers", total (functionsIn >> List.length) )
+        , ( "checkedTargets", total (\m -> List.length (List.filter (\row -> Dict.member (ReadSet.targetsKey (TOpt.Global m.home row.name) row.globals) settled.table.targets) m.targets)) )
+        ]
+    }
+
+
+{-| The source with the nodes of the modules that were decoded since.
+-}
+sourceAt : S -> Source -> Source
+sourceAt s source =
+    { source
+        | node =
+            \g ->
+                case Dict.get (BodyHash.globalName g) s.env.bodies.before of
+                    Just node ->
+                        Just node
+
+                    Nothing ->
+                        source.node g
+    }
 
 
 homeName : List TOpt.Global -> ModuleName.Canonical
@@ -631,7 +1132,7 @@ inferred globals s0 =
     if s0.env.lss.enabled then
         List.foldl
             (\g s ->
-                case Engine.nodeOf g s.env of
+                case Engine.slotOf g s.env of
                     Just _ ->
                         Tuple.second (LssInfer.signatureFor g s)
 
@@ -666,8 +1167,7 @@ interfaceOf source s g annotation =
     SH.initW
         |> SH.pairW annotation
         |> SH.pairW (ReadSet.interfaceHash s g)
-        |> (\h -> List.foldl SH.intW h (source.eta g))
-        |> aliasW source 1000 g
+        |> passesReadW source g
         |> SH.finishW
 
 
@@ -677,7 +1177,7 @@ passes follow from a reference to it: the name of each global on it with what th
 passes after; and the kernel at its end, with the type the last definition gives
 it. The type of a reference to a global is left out, as no pass reads it.
 -}
-aliasW : Source -> Int -> TOpt.Global -> SH.Wide -> SH.Wide
+aliasW : Before a -> Int -> TOpt.Global -> SH.Wide -> SH.Wide
 aliasW source fuel g h =
     let
         body : Maybe (TOpt.Expr TypeIds.MVarId)
@@ -805,8 +1305,20 @@ encode settled s =
 
                 ( defsE, t3 ) =
                     listE (defE ctx s m.home) m.defs t2
+
+                ( afterE, t4 ) =
+                    listE (\( name, after ) t -> stringsE [ name ] t |> Tuple.mapFirst (\e -> BE.sequence [ e, UE.uintV after ])) m.beside.after t3
+
+                ( parametersE, tP ) =
+                    listE (\( name, number ) t -> stringsE [ name ] t |> Tuple.mapFirst (\e -> BE.sequence [ e, UE.uintV number ])) m.beside.parameters t4
+
+                ( lambdasE, t5 ) =
+                    listE lambdaE m.beside.lambdas tP
+
+                ( targetsE, t6 ) =
+                    listE targetE m.targets t5
             in
-            ( BE.sequence [ homeE, textE m.artefact, foreignE, hashE m.seen, defsE ] :: acc, t3 )
+            ( BE.sequence [ homeE, textE m.artefact, foreignE, hashE m.seen, defsE, hashE m.beside.reads, afterE, parametersE, lambdasE, targetsE ] :: acc, t6 )
 
         ( modulesRev, tables ) =
             List.foldl step ( [], Codec.emptyTables s.monoKeys ) settled.modules
@@ -822,14 +1334,38 @@ encode settled s =
         )
 
 
+targetE : Targets -> Codec.Tables -> ( BE.Encoder, Codec.Tables )
+targetE row t0 =
+    let
+        ( nameE, t1 ) =
+            stringsE [ row.name ] t0
+
+        ( globalsE, t2 ) =
+            listE globalE row.globals t1
+    in
+    ( BE.sequence [ nameE, globalsE, Codec.listE hashE row.annotations ], t2 )
+
+
+lambdaE : Lambda -> Codec.Tables -> ( BE.Encoder, Codec.Tables )
+lambdaE lambda t0 =
+    let
+        ( placeE, t1 ) =
+            stringsE [ lambda.place ] t0
+
+        ( freeE, t2 ) =
+            stringsE lambda.free t1
+    in
+    ( BE.sequence [ UE.uintV lambda.number, placeE, UE.uintV (List.length lambda.free), freeE ], t2 )
+
+
 textE : String -> BE.Encoder
 textE x =
     BE.sequence [ UE.uintV (BE.getStringWidth x), BE.string x ]
 
 
 textD : BD.Decoder String
-textD =
-    Codec.tok |> BD.andThen BD.string
+textD b off =
+    Decode.stringD b off
 
 
 hashE : ( Int, Int ) -> BE.Encoder
@@ -839,8 +1375,8 @@ hashE ( a, b ) =
 
 
 hashD : BD.Decoder ( Int, Int )
-hashD =
-    BD.map2 (\a b -> ( floor a, floor b )) (BD.float64 Bytes.LE) (BD.float64 Bytes.LE)
+hashD b off =
+    Decode.wideD b off
 
 
 stringsE : List String -> Codec.Tables -> ( BE.Encoder, Codec.Tables )
@@ -886,7 +1422,7 @@ defE ctx s home d t0 =
 
         signature : Maybe Engine.LssSignature
         signature =
-            Engine.nodeOf g s.env
+            Engine.slotOf g s.env
                 |> Maybe.andThen (\_ -> Engine.globalIdOf g s)
                 |> Maybe.andThen (\id -> Engine.lssSignatureOf id s)
 
@@ -936,79 +1472,238 @@ arrowE ctx fact t0 =
 -}
 parse : Bytes -> Maybe File
 parse bytes =
-    BD.decode
-        (BD.map3 (\header strings rows -> ( header, Array.fromList strings, rows ))
-            textD
-            (Codec.listD textD)
-            (Codec.listD Codec.rowDecoder)
-            |> BD.andThen
-                (\( header, strings, rows ) ->
-                    BD.map (File header strings rows) (Codec.listD (moduleD strings))
-                )
-        )
-        bytes
+    BD.decode fileD bytes
 
 
+{-| A decoder for a file, as `encode` writes it: the header, the strings, the rows and the modules.
+-}
+fileD : BD.Decoder File
+fileD b off =
+    let
+        ( o1, header ) =
+            textD b off
+
+        ( o2, texts ) =
+            Decode.listD textD b o1
+
+        ( o3, rows ) =
+            Decode.listD Decode.rowDecoder b o2
+
+        strings : Array String
+        strings =
+            Array.fromList texts
+
+        ( o4, modules ) =
+            Decode.listD (moduleD strings) b o3
+    in
+    ( o4, { header = header, strings = strings, rows = rows, modules = modules } )
+
+
+{-| Produces a decoder for a string of the file, written as its index in `strings`. An index that the file does not
+have gives the empty string.
+-}
+nameD : Array String -> BD.Decoder String
+nameD strings b off =
+    let
+        ( o, i ) =
+            Decode.tok b off
+    in
+    ( o, Maybe.withDefault "" (Array.get i strings) )
+
+
+{-| Produces a decoder for a module name, written as three strings of the file.
+-}
+homeD : Array String -> BD.Decoder ModuleName.Canonical
+homeD strings b off =
+    let
+        ( o1, author ) =
+            nameD strings b off
+
+        ( o2, project ) =
+            nameD strings b o1
+
+        ( o3, moduleName ) =
+            nameD strings b o2
+    in
+    ( o3, ModuleName.Canonical ( author, project ) moduleName )
+
+
+{-| Produces a decoder for a global of another module that a module names.
+-}
+foreignD : Array String -> BD.Decoder TOpt.Global
+foreignD strings b off =
+    let
+        ( o1, home ) =
+            homeD strings b off
+
+        ( o2, name ) =
+            nameD strings b o1
+    in
+    ( o2, TOpt.Global home name )
+
+
+{-| Produces a decoder for a definition and its signature.
+-}
+defD : Array String -> BD.Decoder ( Def, StoredSignature )
+defD strings b off =
+    let
+        ( o1, name ) =
+            nameD strings b off
+
+        ( o2, interface ) =
+            hashD b o1
+
+        ( o3, signature ) =
+            hashD b o2
+
+        ( o4, static ) =
+            hashD b o3
+
+        ( o5, stored ) =
+            signatureD b o4
+    in
+    ( o5, ( { name = name, interface = interface, signature = signature, static = static }, stored ) )
+
+
+{-| Produces a decoder for a module, given the strings of the file.
+-}
 moduleD : Array String -> BD.Decoder StoredModule
-moduleD strings =
+moduleD strings b off =
     let
-        textAt : Int -> String
-        textAt i =
-            Maybe.withDefault "" (Array.get i strings)
+        ( o1, home ) =
+            homeD strings b off
 
-        nameD : BD.Decoder String
-        nameD =
-            BD.map textAt Codec.tok
+        ( o2, artefact ) =
+            textD b o1
 
-        homeD : BD.Decoder ModuleName.Canonical
-        homeD =
-            BD.map3 (\a p m -> ModuleName.Canonical ( a, p ) m) nameD nameD nameD
+        ( o3, foreign ) =
+            Decode.listD (foreignD strings) b o2
 
-        foreignD : BD.Decoder TOpt.Global
-        foreignD =
-            BD.map2 TOpt.Global homeD nameD
+        ( o4, seen ) =
+            hashD b o3
 
-        defD : BD.Decoder ( Def, StoredSignature )
-        defD =
-            BD.map2 Tuple.pair (BD.map4 Def nameD hashD hashD hashD) signatureD
+        ( o5, defs ) =
+            Decode.listD (defD strings) b o4
+
+        ( oReads, reads ) =
+            hashD b o5
+
+        ( o6, after ) =
+            Decode.listD (afterD strings) b oReads
+
+        ( oParameters, parameters ) =
+            Decode.listD (afterD strings) b o6
+
+        ( o7, lambdas ) =
+            Decode.listD (lambdaD strings) b oParameters
+
+        ( o8, targets ) =
+            Decode.listD (targetD strings) b o7
     in
-    BD.map5
-        (\home artefact foreign seen defs ->
-            { mod = { home = home, artefact = artefact, foreign = foreign, seen = seen, defs = List.map Tuple.first defs }
-            , signatures = List.map Tuple.second defs
+    ( o8
+    , { mod =
+            { home = home
+            , artefact = artefact
+            , foreign = foreign
+            , seen = seen
+            , defs = List.map Tuple.first defs
+            , beside = { reads = reads, after = after, parameters = parameters, lambdas = lambdas }
+            , targets = targets
             }
-        )
-        homeD
-        textD
-        (Codec.listD foreignD)
-        hashD
-        (Codec.listD defD)
+      , signatures = List.map Tuple.second defs
+      }
+    )
 
 
-signatureD : BD.Decoder StoredSignature
-signatureD =
+targetD : Array String -> BD.Decoder Targets
+targetD strings b off =
     let
-        arrowD : BD.Decoder StoredArrow
-        arrowD =
-            BD.map5 (\rep top topKind members sources -> { rep = rep, top = top == 1, topKind = topKind, members = members, sources = sources })
-                Codec.tok
-                Codec.tok
-                Codec.tok
-                (Codec.listD Codec.tok)
-                (Codec.listD Codec.tok)
+        ( o1, name ) =
+            nameD strings b off
+
+        ( o2, globals ) =
+            Decode.listD (foreignD strings) b o1
+
+        ( o3, annotations ) =
+            Decode.listD hashD b o2
     in
-    Codec.tok
-        |> BD.andThen
-            (\tag ->
-                if tag == 0 then
-                    BD.succeed NoSignature
+    ( o3, { name = name, globals = globals, annotations = annotations } )
 
-                else if tag == 1 then
-                    BD.map Arrows (Codec.listD arrowD)
 
-                else
-                    BD.succeed (Trivial (tag - 2))
-            )
+{-| Produces a decoder for a definition's name with a number of parameters.
+-}
+afterD : Array String -> BD.Decoder ( String, Int )
+afterD strings b off =
+    let
+        ( o1, name ) =
+            nameD strings b off
+
+        ( o2, after ) =
+            Decode.tok b o1
+    in
+    ( o2, ( name, after ) )
+
+
+{-| Produces a decoder for what the file has of a lambda.
+-}
+lambdaD : Array String -> BD.Decoder Lambda
+lambdaD strings b off =
+    let
+        ( o1, number ) =
+            Decode.tok b off
+
+        ( o2, place ) =
+            nameD strings b o1
+
+        ( o3, free ) =
+            Decode.listD (nameD strings) b o2
+    in
+    ( o3, { number = number, place = place, free = free } )
+
+
+{-| A decoder for the facts of an arrow of a signature.
+-}
+arrowD : BD.Decoder StoredArrow
+arrowD b off =
+    let
+        ( o1, rep ) =
+            Decode.tok b off
+
+        ( o2, top ) =
+            Decode.tok b o1
+
+        ( o3, topKind ) =
+            Decode.tok b o2
+
+        ( o4, members ) =
+            Decode.toks b o3
+
+        ( o5, sources ) =
+            Decode.toks b o4
+    in
+    ( o5, { rep = rep, top = top == 1, topKind = topKind, members = members, sources = sources } )
+
+
+{-| A decoder for a stored signature: 0 for none, 1 and the arrows, or the number of arrows of a trivial one plus 2.
+-}
+signatureD : BD.Decoder StoredSignature
+signatureD b off =
+    let
+        ( o, tag ) =
+            Decode.tok b off
+    in
+    if tag == 0 then
+        ( o, NoSignature )
+
+    else if tag == 1 then
+        let
+            ( o1, arrows ) =
+                Decode.listD arrowD b o
+        in
+        ( o1, Arrows arrows )
+
+    else
+        ( o, Trivial (tag - 2) )
 
 
 
@@ -1037,7 +1732,7 @@ differences reused computed =
                     else
                         Just ("the definitions file: " ++ key ++ "." ++ y.name)
             in
-            if ( a.home, a.artefact, List.map BodyHash.globalName a.foreign ) /= ( b.home, b.artefact, List.map BodyHash.globalName b.foreign ) || a.seen /= b.seen || List.length a.defs /= List.length b.defs then
+            if ( a.home, a.artefact, List.map BodyHash.globalName a.foreign ) /= ( b.home, b.artefact, List.map BodyHash.globalName b.foreign ) || a.seen /= b.seen || a.beside /= b.beside || List.length a.defs /= List.length b.defs then
                 [ "the definitions file: module " ++ key ]
 
             else

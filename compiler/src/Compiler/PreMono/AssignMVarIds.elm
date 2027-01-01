@@ -1,5 +1,5 @@
 module Compiler.PreMono.AssignMVarIds exposing
-    ( GlobalMVarState, assignIds
+    ( GlobalMVarState, ModuleIds, assignIds, Outside, assignBeside, assignMore, leavingOut, enter, drawn, numbering, Numbering
     , freshMVarId, mintLamId, mintArrowId
     )
 
@@ -9,7 +9,7 @@ different definitions. This module gives the type variables, lambdas and arrows
 of a merged typed graph ids that mean the same throughout the program, turning
 a `TOpt.GlobalGraph SharedType.Var` into a `TOpt.GlobalGraph MVarId`.
 
-Three supplies of ids are drawn from as the graph is walked. An _MVarId_ names a
+Three kinds of ids are drawn as the graph is walked. An _MVarId_ names a
 type variable. A source-lambda id is stamped onto every `Function` and
 `TrackedFunction`, replacing whatever id it had. An _ArrowId_ is put into the
 slot of every `Can.TLambda`, so every arrow of the output carries an `Arrow`
@@ -53,13 +53,27 @@ means another arrow in each of them, so what was rewritten in one module is not 
 in another. Without solver roots every occurrence is rewritten, because each of its
 arrows needs an id of its own.
 
-The walk visits the annotations and then the nodes, each in key order, so the
-ids are the same every time a given graph is processed with the same flags. The
-returned state holds the supplies where the walk left them; `freshMVarId`,
-`mintLamId` and `mintArrowId` draw further ids from it that collide with none
-assigned here.
+**Each module has supplies of its own**, so that its ids follow from the module and
+from nothing in another one. The modules are numbered in the order of their
+names, and the `n`th id that module `m` of `M` draws is `n * M + m`. No two
+modules can draw one id, and neither has to know how many the other has drawn.
 
-@docs GlobalMVarState, assignIds
+**Within a module the walk takes first what can be known without the bodies**
+(`Compiler.IR.Typed.Stub`), so that this part has the same ids whether the
+bodies are there or not. Each step goes through the definitions in key order:
+
+1.  the annotations of the definitions that have a node;
+2.  of each node what the stub has: the whole node if its body is one leaf or it
+    has none, else its type, or the types of a cycle's members;
+3.  the bodies, each in the scope that its node began in step 2;
+4.  the annotations without a node, which no stub has.
+
+The returned state holds the supplies where the walk left them. The passes that run
+next draw further ids with `freshMVarId`, `mintLamId` and `mintArrowId`, each from
+the supplies of the module that was named last with `enter`. What the
+monomorphizer makes itself is numbered from `TypeIds.firstRunId`, above all of these.
+
+@docs GlobalMVarState, ModuleIds, assignIds, Outside, assignBeside, assignMore, leavingOut, enter, drawn, numbering, Numbering
 @docs freshMVarId, mintLamId, mintArrowId
 
 -}
@@ -72,24 +86,26 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.SharedType as SharedType
+import Compiler.IR.Typed.Stub as Stub
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Type.SolverRoots as SolverRoots
 import Data.Map as DMap
 import Data.NonEmptyList as NE
+import Data.Set exposing (EverySet)
 import Dict exposing (Dict)
+import System.Crash exposing (crash)
 
 
 {-| The id supplies and side tables of one assignment, together with the
 counts of an optional census.
 
-`superVars` is the super table, keyed by `Id.toComparable` of an MVarId.
-`nextLam` is the source-lambda id supply; ids are drawn from it in order from
-`TypeIds.firstSrcLambdaId`, so the number minted is the distance between the
-two. `rootEnv` and `arrowRootEnv` map a pair of home module and solver root
-index to the MVarId or `ArrowId` given to that root. `sharedTypes` maps the rows
-of shared types that the walk has met in the module `sharedModule` (a home module's
-key) to those types with ids assigned; it starts again when the walk meets a shared
-type in another module. All of these are empty in the state `assignIds` returns.
+`superVars` is the super table, keyed by `Id.toComparable` of an MVarId, for all
+modules. `step` is the number of modules, by which each supply advances.
+
+The fields from `moduleKey` to `sharedTypes` are the `ModuleIds` of the module that
+the walk is in, whose key `moduleKey` is; `others` has those of the other
+modules, and what it has for this one is out of date. `enter` changes from one to
+another.
 
 The census, kept only when `stampCensusOn` is set, classifies each type the walk
 starts on (not each subtree) by the number of new `ArrowId`s it drew from the
@@ -101,14 +117,16 @@ counted in `typesNone`.
 
 -}
 type alias GlobalMVarState =
-    { nextId : TypeIds.MVarId
-    , superVars : Dict Int Vars.SuperType
-    , rootEnv : Dict ( String, Int ) TypeIds.MVarId
+    { superVars : Dict Int Vars.SuperType
+    , step : Int
+    , moduleKey : String
+    , nextId : TypeIds.MVarId
     , nextLam : TypeIds.SrcLambdaId
     , nextArrow : TypeIds.ArrowId
-    , arrowRootEnv : Dict ( String, Int ) TypeIds.ArrowId
-    , sharedModule : String
+    , rootEnv : Dict Int TypeIds.MVarId
+    , arrowRootEnv : Dict Int TypeIds.ArrowId
     , sharedTypes : Dict Int (Can.Type TypeIds.MVarId)
+    , others : Dict String ModuleIds
 
     -- The census
     , stampCensusOn : Bool
@@ -118,6 +136,25 @@ type alias GlobalMVarState =
     , typesPartial : Int
     , arrowsInNone : Int
     , arrowsUnstampedInPartial : Int
+    }
+
+
+{-| What the assignment keeps for one module.
+
+`nextId`, `nextLam` and `nextArrow` are the ids that the module's next type
+variable, lambda and arrow get. `rootEnv` and `arrowRootEnv` map the index of a
+solver root of the module to the MVarId or `ArrowId` given to that root, and
+`sharedTypes` the rows of shared types that the walk has met in the module to those
+types with ids assigned. These three are empty in the state `assignIds` returns.
+
+-}
+type alias ModuleIds =
+    { nextId : TypeIds.MVarId
+    , nextLam : TypeIds.SrcLambdaId
+    , nextArrow : TypeIds.ArrowId
+    , rootEnv : Dict Int TypeIds.MVarId
+    , arrowRootEnv : Dict Int TypeIds.ArrowId
+    , sharedTypes : Dict Int (Can.Type TypeIds.MVarId)
     }
 
 
@@ -134,13 +171,18 @@ type alias SchemeEnv =
 
 
 {-| The current scope, the state being threaded, and what the walk knows about
-the global it is inside: its scheme roots and its home module's key.
+the global it is inside: its scheme roots.
+
+`given` is the type of the next expression that the walk comes to, when that type
+has got its ids before: the type of a value in a cycle, which stands in the value's
+own expression and which the walk takes before the bodies.
+
 -}
 type alias Ctx =
     { env : SchemeEnv
     , state : GlobalMVarState
     , schemeRootsForDef : SolverRoots.SchemeRootsForDef
-    , moduleKey : String
+    , given : Maybe (Can.Type TypeIds.MVarId)
     , useSolverRoots : Bool -- one ArrowId per SolverRoot, rather than one per arrow
     }
 
@@ -157,7 +199,7 @@ freshLamId ctx =
             st.nextLam
     in
     ( lamId
-    , { ctx | state = { st | nextLam = Id.succ lamId } }
+    , { ctx | state = { st | nextLam = Id.advance st.step lamId } }
     )
 
 
@@ -172,7 +214,7 @@ mintLamId st =
             st.nextLam
     in
     ( lamId
-    , { st | nextLam = Id.succ lamId }
+    , { st | nextLam = Id.advance st.step lamId }
     )
 
 
@@ -181,7 +223,7 @@ code that holds a `GlobalMVarState` after assignment.
 -}
 mintArrowId : GlobalMVarState -> ( TypeIds.ArrowId, GlobalMVarState )
 mintArrowId st =
-    ( st.nextArrow, { st | nextArrow = Id.succ st.nextArrow } )
+    ( st.nextArrow, { st | nextArrow = Id.advance st.step st.nextArrow } )
 
 
 {-| Returns the next `ArrowId` and the context with the supply advanced.
@@ -195,7 +237,7 @@ freshArrowId ctx =
         arrowId =
             st.nextArrow
     in
-    ( arrowId, { ctx | state = { st | nextArrow = Id.succ arrowId } } )
+    ( arrowId, { ctx | state = { st | nextArrow = Id.advance st.step arrowId } } )
 
 
 {-| Returns the `ArrowId` of the solver root `rootIdx` of the current module,
@@ -208,11 +250,7 @@ the body.
 -}
 ensureArrowIdForRoot : Int -> Ctx -> ( TypeIds.ArrowId, Ctx )
 ensureArrowIdForRoot rootIdx ctx =
-    let
-        key =
-            ( ctx.moduleKey, rootIdx )
-    in
-    case Dict.get key ctx.state.arrowRootEnv of
+    case Dict.get rootIdx ctx.state.arrowRootEnv of
         Just arrowId ->
             ( arrowId, ctx )
 
@@ -224,22 +262,7 @@ ensureArrowIdForRoot rootIdx ctx =
                 st =
                     ctx1.state
             in
-            ( arrowId, { ctx1 | state = { st | arrowRootEnv = Dict.insert key arrowId st.arrowRootEnv } } )
-
-
-{-| Runs `work` in a new, empty scope and returns its result with the outer
-scope restored and the state `work` left behind.
--}
-withFreshBinding : Ctx -> (Ctx -> ( a, Ctx )) -> ( a, Ctx )
-withFreshBinding outerCtx work =
-    let
-        bindingCtx =
-            { outerCtx | env = Dict.empty }
-
-        ( result, bindingCtx1 ) =
-            work bindingCtx
-    in
-    ( result, { outerCtx | state = bindingCtx1.state } )
+            ( arrowId, { ctx1 | state = { st | arrowRootEnv = Dict.insert rootIdx arrowId st.arrowRootEnv } } )
 
 
 
@@ -254,21 +277,93 @@ arrow, as the module docstring describes, and the state the supplies ended in.
 The first flag makes arrows of one module stamped with the same `SolverRoot`
 share an `ArrowId`; the second turns the census on. The output graph's
 scheme-roots table is empty, and so are `rootEnv`, `arrowRootEnv` and
-`sharedTypes` in the returned state.
+`sharedTypes` of every module in the returned state.
 
 -}
 assignIds : Bool -> Bool -> TOpt.GlobalGraph SharedType.Var -> ( TOpt.GlobalGraph TypeIds.MVarId, GlobalMVarState )
-assignIds useSolverRoots censusOn (TOpt.GlobalGraph nodes fields annotations allSchemeRoots) =
+assignIds useSolverRoots censusOn graph =
     let
+        assigned : { graph : TOpt.GlobalGraph TypeIds.MVarId, outside : Outside TypeIds.MVarId, state : GlobalMVarState }
+        assigned =
+            assignBeside useSolverRoots censusOn DMap.empty graph
+    in
+    ( assigned.graph, assigned.state )
+
+
+{-| The definitions whose bodies are not loaded, each as the stub of its module has it
+(`Stub.Body` or `Stub.Group`).
+-}
+type alias Outside id =
+    DMap.Dict String TOpt.Global (Stub.Shape id)
+
+
+{-| Does what `assignIds` does for a program of which some modules are there as stubs.
+`outside` has their definitions with a body. The graph has every other node of these
+modules and all of the loaded ones, and the annotations and scheme roots of both.
+
+Every node of the returned graph, the annotation of everything that has a node, and every type of
+`outside` has the ids that it has in the whole program: what a stub has is walked first in each module, and
+nothing that is drawn later in a module without its bodies is in the result (MONO_075).
+
+-}
+assignBeside :
+    Bool
+    -> Bool
+    -> Outside SharedType.Var
+    -> TOpt.GlobalGraph SharedType.Var
+    -> { graph : TOpt.GlobalGraph TypeIds.MVarId, outside : Outside TypeIds.MVarId, state : GlobalMVarState }
+assignBeside useSolverRoots censusOn outside ((TOpt.GlobalGraph nodes _ annotations _) as graph) =
+    let
+        homesOf : DMap.Dict String TOpt.Global a -> Dict String () -> Dict String ()
+        homesOf table found =
+            DMap.foldl (\global _ acc -> Dict.insert (moduleKeyOf global) () acc) found table
+
+        homes : Dict String ()
+        homes =
+            Dict.empty |> homesOf nodes |> homesOf annotations |> homesOf outside
+    in
+    assignNumbered { step = max 1 (Dict.size homes), modules = Dict.foldl (\key () acc -> Dict.insert key (Dict.size acc) acc) Dict.empty homes } useSolverRoots censusOn outside graph
+
+
+{-| Gives ids to some modules of a program of which others have theirs already. The graph has all
+nodes of these modules, their annotations and their scheme roots, and nothing of the other
+modules. `numbering` is that of the program. Everything gets the ids that it has in the whole program.
+-}
+assignMore : Numbering -> Bool -> Bool -> TOpt.GlobalGraph SharedType.Var -> ( TOpt.GlobalGraph TypeIds.MVarId, GlobalMVarState )
+assignMore numbers useSolverRoots censusOn graph =
+    let
+        assigned : { graph : TOpt.GlobalGraph TypeIds.MVarId, outside : Outside TypeIds.MVarId, state : GlobalMVarState }
+        assigned =
+            assignNumbered numbers useSolverRoots censusOn DMap.empty graph
+    in
+    ( assigned.graph, assigned.state )
+
+
+assignNumbered :
+    Numbering
+    -> Bool
+    -> Bool
+    -> Outside SharedType.Var
+    -> TOpt.GlobalGraph SharedType.Var
+    -> { graph : TOpt.GlobalGraph TypeIds.MVarId, outside : Outside TypeIds.MVarId, state : GlobalMVarState }
+assignNumbered numbers useSolverRoots censusOn outside (TOpt.GlobalGraph nodes fields annotations allSchemeRoots) =
+    let
+        nothingDrawn : ModuleIds
+        nothingDrawn =
+            startingAt 0
+
+        state0 : GlobalMVarState
         state0 =
-            { nextId = TypeIds.firstMVarId
-            , superVars = Dict.empty
+            { superVars = Dict.empty
+            , step = numbers.step
+            , moduleKey = ""
+            , nextId = nothingDrawn.nextId
+            , nextLam = nothingDrawn.nextLam
+            , nextArrow = nothingDrawn.nextArrow
             , rootEnv = Dict.empty
-            , nextLam = TypeIds.firstSrcLambdaId
-            , nextArrow = TypeIds.firstArrowId
             , arrowRootEnv = Dict.empty
-            , sharedModule = ""
             , sharedTypes = Dict.empty
+            , others = Dict.map (\_ number -> startingAt number) numbers.modules
             , stampCensusOn = censusOn
             , arrowsStamped = 0
             , typesAll = 0
@@ -278,15 +373,196 @@ assignIds useSolverRoots censusOn (TOpt.GlobalGraph nodes fields annotations all
             , arrowsUnstampedInPartial = 0
             }
 
-        ( newAnnotations, state1 ) =
-            rewriteAnnotationsByGlobal useSolverRoots allSchemeRoots annotations state0
+        given : DMap.Dict String TOpt.Global (Given SharedType.Var)
+        given =
+            DMap.foldl (\global shape acc -> DMap.insert TOpt.toComparableGlobal global (InStub shape) acc)
+                (DMap.map (\_ node -> Loaded node) nodes)
+                outside
 
-        ( newNodes, state2 ) =
-            rewriteNodes useSolverRoots allSchemeRoots nodes state1
+        ( annotationsOfNodes, ( state1, withoutNode ) ) =
+            rewriteAnnotationsOfNodes useSolverRoots allSchemeRoots given annotations state0
+
+        ( heads, state2 ) =
+            rewriteHeads useSolverRoots allSchemeRoots given state1
+
+        ( newNodes, state3 ) =
+            rewriteBodies useSolverRoots allSchemeRoots heads state2
+
+        ( newAnnotations, state4 ) =
+            List.foldr
+                (\( global, ann ) ( acc, st ) ->
+                    rewriteAnnotationOf useSolverRoots allSchemeRoots (TOpt.toComparableGlobal global) global ann st
+                        |> Tuple.mapFirst (\new -> DMap.insert TOpt.toComparableGlobal global new acc)
+                )
+                ( annotationsOfNodes, state3 )
+                withoutNode
     in
-    ( TOpt.GlobalGraph newNodes fields newAnnotations DMap.empty
-    , { state2 | rootEnv = Dict.empty, arrowRootEnv = Dict.empty, sharedModule = "", sharedTypes = Dict.empty }
-    )
+    { graph = TOpt.GlobalGraph newNodes fields newAnnotations DMap.empty
+    , outside = DMap.foldl stillOutside DMap.empty heads
+    , state =
+        { state4
+            | rootEnv = Dict.empty
+            , arrowRootEnv = Dict.empty
+            , sharedTypes = Dict.empty
+            , others = Dict.map (\_ ids -> { ids | rootEnv = Dict.empty, arrowRootEnv = Dict.empty, sharedTypes = Dict.empty }) state4.others
+        }
+    }
+
+
+{-| Takes the definitions for which `isLeftOut` holds out of a program, in the form that their
+stub has. One that the stub has whole stays.
+-}
+leavingOut : (TOpt.Global -> Bool) -> TOpt.GlobalGraph id -> ( Outside id, TOpt.GlobalGraph id )
+leavingOut isLeftOut (TOpt.GlobalGraph nodes fields annotations roots) =
+    DMap.foldl
+        (\((TOpt.Global home _) as g) node ( out, kept ) ->
+            if isLeftOut g then
+                case Stub.shapeOf home node of
+                    Stub.Whole whole ->
+                        ( out, DMap.insert TOpt.toComparableGlobal g whole kept )
+
+                    shape ->
+                        ( DMap.insert TOpt.toComparableGlobal g shape out, kept )
+
+            else
+                ( out, DMap.insert TOpt.toComparableGlobal g node kept )
+        )
+        ( DMap.empty, DMap.empty )
+        nodes
+        |> Tuple.mapSecond (\kept -> TOpt.GlobalGraph kept fields annotations roots)
+
+
+{-| How the lambdas of each module are numbered: the n-th that the module with number m
+draws has the id `first + n * step + m`. A file that says something of a lambda names it by
+its module and n, since m and `step` change when the program gets another module.
+-}
+type alias Numbering =
+    { step : Int
+    , modules : Dict String Int
+    }
+
+
+{-| Returns the numbering of the program that `assignIds` returned this state for. The modules
+are known by `ModuleName.toComparableCanonical`.
+-}
+numbering : GlobalMVarState -> Numbering
+numbering state =
+    { step = state.step
+    , modules = Dict.foldl (\key _ acc -> Dict.insert key (Dict.size acc) acc) Dict.empty state.others
+    }
+
+
+{-| A definition as the walk is given it: its node, or what the stub has of one whose body
+is not loaded.
+-}
+type Given id
+    = Loaded (TOpt.Node id)
+    | InStub (Stub.Shape id)
+
+
+{-| Adds a definition whose body is not loaded, with the ids of its types.
+-}
+stillOutside : TOpt.Global -> Head -> Outside TypeIds.MVarId -> Outside TypeIds.MVarId
+stillOutside global head acc =
+    case head of
+        OutsideHead shape ->
+            DMap.insert TOpt.toComparableGlobal global shape acc
+
+        _ ->
+            acc
+
+
+{-| The supplies of the module with this number before it has drawn an id.
+-}
+startingAt : Int -> ModuleIds
+startingAt number =
+    { nextId = Id.advance number TypeIds.firstMVarId
+    , nextLam = Id.advance number TypeIds.firstSrcLambdaId
+    , nextArrow = Id.advance number TypeIds.firstArrowId
+    , rootEnv = Dict.empty
+    , arrowRootEnv = Dict.empty
+    , sharedTypes = Dict.empty
+    }
+
+
+{-| Makes the module of `global` the one from whose supplies ids are drawn. A pass
+calls this for each node before it draws an id for it, so that the ids of the node
+follow from its own module.
+
+A module that `assignIds` has not seen has no supplies, and the state is returned as
+it is. No pass adds a global in a new module.
+
+-}
+enter : TOpt.Global -> GlobalMVarState -> GlobalMVarState
+enter global state =
+    let
+        key : String
+        key =
+            moduleKeyOf global
+    in
+    if key == state.moduleKey then
+        state
+
+    else
+        case Dict.get key state.others of
+            Just ids ->
+                { superVars = state.superVars
+                , step = state.step
+                , moduleKey = key
+                , nextId = ids.nextId
+                , nextLam = ids.nextLam
+                , nextArrow = ids.nextArrow
+                , rootEnv = ids.rootEnv
+                , arrowRootEnv = ids.arrowRootEnv
+                , sharedTypes = ids.sharedTypes
+                , others = withCurrent state
+                , stampCensusOn = state.stampCensusOn
+                , arrowsStamped = state.arrowsStamped
+                , typesAll = state.typesAll
+                , typesNone = state.typesNone
+                , typesPartial = state.typesPartial
+                , arrowsInNone = state.arrowsInNone
+                , arrowsUnstampedInPartial = state.arrowsUnstampedInPartial
+                }
+
+            Nothing ->
+                state
+
+
+{-| Returns `others` with the module that the walk is in among them.
+-}
+withCurrent : GlobalMVarState -> Dict String ModuleIds
+withCurrent state =
+    if state.moduleKey == "" then
+        state.others
+
+    else
+        Dict.insert state.moduleKey
+            { nextId = state.nextId
+            , nextLam = state.nextLam
+            , nextArrow = state.nextArrow
+            , rootEnv = state.rootEnv
+            , arrowRootEnv = state.arrowRootEnv
+            , sharedTypes = state.sharedTypes
+            }
+            state.others
+
+
+{-| Returns how many type variables, lambdas and arrows all modules together have
+drawn so far.
+-}
+drawn : GlobalMVarState -> { variables : Int, lambdas : Int, arrows : Int }
+drawn state =
+    Dict.foldl
+        (\_ ids acc ->
+            { variables = acc.variables + Id.toComparable ids.nextId // state.step
+            , lambdas = acc.lambdas + Id.toComparable ids.nextLam // state.step
+            , arrows = acc.arrows + Id.toComparable ids.nextArrow // state.step
+            }
+        )
+        { variables = 0, lambdas = 0, arrows = 0 }
+        (withCurrent state)
+
 
 
 -- ============================================================================
@@ -313,7 +589,7 @@ freshMVarId maybeSuper state =
     in
     ( currentId
     , { state
-        | nextId = Id.succ currentId
+        | nextId = Id.advance state.step currentId
         , superVars = newSuperVars
       }
     )
@@ -375,11 +651,8 @@ ensureMVarIdForRoot rooted ctx =
             case rooted.var of
                 Vars.Pt idx ->
                     idx
-
-        key =
-            ( ctx.moduleKey, rootIdx )
     in
-    case Dict.get key ctx.state.rootEnv of
+    case Dict.get rootIdx ctx.state.rootEnv of
         Just mvarId ->
             ( mvarId, ctx )
 
@@ -389,7 +662,7 @@ ensureMVarIdForRoot rooted ctx =
                     freshMVarId rooted.super ctx.state
 
                 rootEnv1 =
-                    Dict.insert key mvarId newState.rootEnv
+                    Dict.insert rootIdx mvarId newState.rootEnv
             in
             ( mvarId
             , { ctx | state = { newState | rootEnv = rootEnv1 } }
@@ -415,32 +688,52 @@ ensureBinder name ctx =
 -- ============================================================================
 
 
-{-| Returns every global's annotation with ids assigned, in key order, each in
-its own scope.
+{-| Returns the annotations of the globals that have a node with ids assigned, in
+key order, each in its own scope. The other annotations are returned beside the
+state, the last one first, and have `()` in their place in the table.
 -}
-rewriteAnnotationsByGlobal :
+rewriteAnnotationsOfNodes :
     Bool
     -> TOpt.SchemeRootsByGlobal
+    -> DMap.Dict String TOpt.Global (Given SharedType.Var)
     -> TOpt.AnnotationsByGlobal SharedType.Var
     -> GlobalMVarState
-    -> ( TOpt.AnnotationsByGlobal TypeIds.MVarId, GlobalMVarState )
-rewriteAnnotationsByGlobal useSolverRoots allSchemeRoots annotations state =
+    -> ( TOpt.AnnotationsByGlobal TypeIds.MVarId, ( GlobalMVarState, List ( TOpt.Global, Can.Annotation SharedType.Var ) ) )
+rewriteAnnotationsOfNodes useSolverRoots allSchemeRoots nodes annotations state =
     DMap.mapAccumL
-        (\key global ann st ->
-            let
-                -- `annotations` and `allSchemeRoots` are both filed under
-                -- `TOpt.toComparableGlobal`, so `key` finds `global`'s roots.
-                schemeRootsForDef =
-                    DMap.getProjected key allSchemeRoots
-                        |> Maybe.withDefault Dict.empty
-            in
-            rewriteAnnotation useSolverRoots (moduleKeyOf global) schemeRootsForDef ann st
+        (\key global ann ( st, withoutNode ) ->
+            -- All three tables are filed under `TOpt.toComparableGlobal`.
+            case DMap.getProjected key nodes of
+                Just _ ->
+                    case rewriteAnnotationOf useSolverRoots allSchemeRoots key global ann st of
+                        ( new, st1 ) ->
+                            ( new, ( st1, withoutNode ) )
+
+                Nothing ->
+                    ( Can.Forall Dict.empty Can.TUnit, ( st, ( global, ann ) :: withoutNode ) )
         )
-        state
+        ( state, [] )
         annotations
 
 
-{-| Returns the key of `global`'s home module, which scopes solver root indices.
+{-| Returns the annotation of `global`, whose key is `key`, with ids of its module.
+-}
+rewriteAnnotationOf :
+    Bool
+    -> TOpt.SchemeRootsByGlobal
+    -> String
+    -> TOpt.Global
+    -> Can.Annotation SharedType.Var
+    -> GlobalMVarState
+    -> ( Can.Annotation TypeIds.MVarId, GlobalMVarState )
+rewriteAnnotationOf useSolverRoots allSchemeRoots key global ann state =
+    rewriteAnnotation useSolverRoots
+        (Maybe.withDefault Dict.empty (DMap.getProjected key allSchemeRoots))
+        ann
+        (enter global state)
+
+
+{-| Returns the key of `global`'s home module, by which the modules are numbered.
 -}
 moduleKeyOf : TOpt.Global -> String
 moduleKeyOf global =
@@ -455,18 +748,17 @@ walked, but are still listed by name in the result.
 -}
 rewriteAnnotation :
     Bool
-    -> String
     -> SolverRoots.SchemeRootsForDef
     -> Can.Annotation SharedType.Var
     -> GlobalMVarState
     -> ( Can.Annotation TypeIds.MVarId, GlobalMVarState )
-rewriteAnnotation useSolverRoots moduleKey schemeRootsForDef (Can.Forall freeVars tipe) state =
+rewriteAnnotation useSolverRoots schemeRootsForDef (Can.Forall freeVars tipe) state =
     let
         ctx0 =
             { env = Dict.empty
             , state = state
             , schemeRootsForDef = schemeRootsForDef
-            , moduleKey = moduleKey
+            , given = Nothing
             , useSolverRoots = useSolverRoots
             }
 
@@ -487,122 +779,300 @@ rewriteAnnotation useSolverRoots moduleKey schemeRootsForDef (Can.Forall freeVar
 -- ============================================================================
 
 
-{-| Returns every global's node with ids assigned, in key order, each in its own
-scope.
+{-| A node after the first of its two steps: what the stub has of it has its ids, and
+its bodies are as they were.
+
+  - `Done`: a node without a body, or whose body is one leaf. Nothing is left to do.
+  - `Definition`: a definition, tracked if it has a region, with its type and the scope
+    that the type began.
+  - `Group`: a cycle, whose members have each a type and a scope.
+  - `OutsideHead`: a definition or a cycle whose bodies are not loaded. It gets no more ids.
+
 -}
-rewriteNodes :
+type Head
+    = Done (TOpt.Node TypeIds.MVarId)
+    | Definition (Maybe A.Region) (TOpt.Expr SharedType.Var) (EverySet String TOpt.Global) (Maybe Vars.Variable) Begun
+    | Group (List Name) (List ( Name, TOpt.Expr SharedType.Var, Begun )) (List ( TOpt.Def SharedType.Var, Begun )) (EverySet String TOpt.Global)
+    | OutsideHead (Stub.Shape TypeIds.MVarId)
+
+
+{-| The type of a definition with its ids, and the scope after the walk through it.
+-}
+type alias Begun =
+    { tipe : Can.Type TypeIds.MVarId
+    , env : SchemeEnv
+    }
+
+
+{-| Returns every global's node with the ids of what a stub has of it, in key order,
+each in its own scope.
+
+The global of a `Cycle` stands for a group of definitions and has no scheme roots,
+so each definition of the group is walked with those of its own name. Without them
+the definition's node and its annotation would give one type variable two ids.
+
+-}
+rewriteHeads :
     Bool
     -> TOpt.SchemeRootsByGlobal
-    -> DMap.Dict String TOpt.Global (TOpt.Node SharedType.Var)
+    -> DMap.Dict String TOpt.Global (Given SharedType.Var)
     -> GlobalMVarState
-    -> ( DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId), GlobalMVarState )
-rewriteNodes useSolverRoots allSchemeRoots nodes state =
+    -> ( DMap.Dict String TOpt.Global Head, GlobalMVarState )
+rewriteHeads useSolverRoots allSchemeRoots nodes state =
     DMap.mapAccumL
-        (\key global node st ->
+        (\key global given st ->
             let
-                -- `nodes` and `allSchemeRoots` are both filed under
-                -- `TOpt.toComparableGlobal`, so `key` finds `global`'s roots.
-                schemeRootsForDef =
-                    DMap.getProjected key allSchemeRoots
-                        |> Maybe.withDefault Dict.empty
-
+                ctx : Ctx
                 ctx =
-                    { env = Dict.empty
-                    , state = st
-                    , schemeRootsForDef = schemeRootsForDef
-                    , moduleKey = moduleKeyOf global
-                    , useSolverRoots = useSolverRoots
-                    }
-
-                rootsOfMember name =
-                    case global of
-                        TOpt.Global home _ ->
-                            DMap.getProjected (TOpt.toComparableGlobal (TOpt.Global home name)) allSchemeRoots
-                                |> Maybe.withDefault Dict.empty
-
-                ( newNode, ctx1 ) =
-                    rewriteNode rootsOfMember ctx node
+                    scopeOf useSolverRoots (rootsAt allSchemeRoots key) (enter global st)
             in
-            ( newNode, ctx1.state )
+            (case given of
+                Loaded node ->
+                    rewriteHead (rootsBeside allSchemeRoots global) ctx node
+
+                InStub shape ->
+                    rewriteShape (rootsBeside allSchemeRoots global) ctx shape
+            )
+                |> Tuple.mapSecond .state
         )
         state
         nodes
 
 
-{-| Returns `node` with ids assigned. `Link` and `Manager` nodes carry no types
-and are returned unchanged.
-
-The global of a `Cycle` stands for a group of definitions and has no scheme roots,
-so each definition of the group is walked with those that `rootsOfMember` gives for
-its name. Without them the definition's node and its annotation would give one type
-variable two ids.
-
+{-| Returns every node with the ids of its bodies too, in key order.
 -}
-rewriteNode : (Name -> SolverRoots.SchemeRootsForDef) -> Ctx -> TOpt.Node SharedType.Var -> ( TOpt.Node TypeIds.MVarId, Ctx )
-rewriteNode rootsOfMember ctx node =
+rewriteBodies :
+    Bool
+    -> TOpt.SchemeRootsByGlobal
+    -> DMap.Dict String TOpt.Global Head
+    -> GlobalMVarState
+    -> ( DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId), GlobalMVarState )
+rewriteBodies useSolverRoots allSchemeRoots heads state =
+    DMap.foldl
+        (\global head ( acc, st ) ->
+            case head of
+                Done node ->
+                    ( DMap.insert TOpt.toComparableGlobal global node acc, st )
+
+                OutsideHead _ ->
+                    ( acc, st )
+
+                _ ->
+                    rewriteBody (rootsBeside allSchemeRoots global)
+                        (scopeOf useSolverRoots (rootsAt allSchemeRoots (TOpt.toComparableGlobal global)) (enter global st))
+                        head
+                        |> Tuple.mapBoth (\node -> DMap.insert TOpt.toComparableGlobal global node acc) .state
+        )
+        ( DMap.empty, state )
+        heads
+
+
+{-| The context at the start of a scope.
+-}
+scopeOf : Bool -> SolverRoots.SchemeRootsForDef -> GlobalMVarState -> Ctx
+scopeOf useSolverRoots schemeRootsForDef state =
+    { env = Dict.empty
+    , state = state
+    , schemeRootsForDef = schemeRootsForDef
+    , given = Nothing
+    , useSolverRoots = useSolverRoots
+    }
+
+
+{-| Returns the scheme roots of the global with this key, none if it has no entry.
+-}
+rootsAt : TOpt.SchemeRootsByGlobal -> String -> SolverRoots.SchemeRootsForDef
+rootsAt allSchemeRoots key =
+    DMap.getProjected key allSchemeRoots
+        |> Maybe.withDefault Dict.empty
+
+
+{-| Returns the scheme roots of a definition in the same module as the global.
+-}
+rootsBeside : TOpt.SchemeRootsByGlobal -> TOpt.Global -> Name -> SolverRoots.SchemeRootsForDef
+rootsBeside allSchemeRoots (TOpt.Global home _) name =
+    rootsAt allSchemeRoots (TOpt.toComparableGlobal (TOpt.Global home name))
+
+
+{-| Assigns the ids of what the stub has of a node. `Link` and `Manager` nodes carry
+no types. `Stub.isLeaf` decides which bodies belong to it, as it does for the stub.
+-}
+rewriteHead : (Name -> SolverRoots.SchemeRootsForDef) -> Ctx -> TOpt.Node SharedType.Var -> ( Head, Ctx )
+rewriteHead rootsOfMember ctx node =
     case node of
         TOpt.Define expr deps meta ->
-            let
-                ( newMeta, ctx1 ) =
-                    rewriteMeta ctx meta
+            if Stub.isLeaf expr then
+                let
+                    ( newMeta, ctx1 ) =
+                        rewriteMeta ctx meta
 
-                ( newExpr, ctx2 ) =
-                    rewriteExpr ctx1 expr
-            in
-            ( TOpt.Define newExpr deps newMeta, ctx2 )
+                    ( newExpr, ctx2 ) =
+                        rewriteExpr ctx1 expr
+                in
+                ( Done (TOpt.Define newExpr deps newMeta), ctx2 )
+
+            else
+                Tuple.mapFirst (Definition Nothing expr deps meta.tvar) (begin ctx meta.tipe)
 
         TOpt.TrackedDefine region expr deps meta ->
-            let
-                ( newMeta, ctx1 ) =
-                    rewriteMeta ctx meta
+            if Stub.isLeaf expr then
+                let
+                    ( newMeta, ctx1 ) =
+                        rewriteMeta ctx meta
 
-                ( newExpr, ctx2 ) =
-                    rewriteExpr ctx1 expr
-            in
-            ( TOpt.TrackedDefine region newExpr deps newMeta, ctx2 )
+                    ( newExpr, ctx2 ) =
+                        rewriteExpr ctx1 expr
+                in
+                ( Done (TOpt.TrackedDefine region newExpr deps newMeta), ctx2 )
+
+            else
+                Tuple.mapFirst (Definition (Just region) expr deps meta.tvar) (begin ctx meta.tipe)
 
         TOpt.Ctor index arity canType ->
-            let
-                ( newType, ctx1 ) =
-                    rewriteCanTypeTop ctx canType
-            in
-            ( TOpt.Ctor index arity newType, ctx1 )
+            Tuple.mapFirst (TOpt.Ctor index arity >> Done) (rewriteCanTypeTop ctx canType)
 
         TOpt.Enum index canType ->
-            let
-                ( newType, ctx1 ) =
-                    rewriteCanTypeTop ctx canType
-            in
-            ( TOpt.Enum index newType, ctx1 )
+            Tuple.mapFirst (TOpt.Enum index >> Done) (rewriteCanTypeTop ctx canType)
 
         TOpt.Box canType ->
-            let
-                ( newType, ctx1 ) =
-                    rewriteCanTypeTop ctx canType
-            in
-            ( TOpt.Box newType, ctx1 )
+            Tuple.mapFirst (TOpt.Box >> Done) (rewriteCanTypeTop ctx canType)
 
         TOpt.Link global ->
-            ( TOpt.Link global, ctx )
+            ( Done (TOpt.Link global), ctx )
 
         TOpt.Cycle names valueDefs funcDefs deps ->
             let
-                ( newValueDefs, ctx1 ) =
-                    rewriteValueDefs rootsOfMember ctx valueDefs
+                member : Name -> Can.Type SharedType.Var -> Ctx -> ( Begun, Ctx )
+                member name tipe c =
+                    begin { c | env = Dict.empty, schemeRootsForDef = rootsOfMember name } tipe
 
-                ( newFuncDefs, ctx2 ) =
-                    rewriteFuncDefs rootsOfMember ctx1 funcDefs
+                ( values, ctx1 ) =
+                    mapAccum (\( name, expr ) c -> Tuple.mapFirst (\begun -> ( name, expr, begun )) (member name (TOpt.typeOf expr) c)) ctx valueDefs
+
+                ( functions, ctx2 ) =
+                    mapAccum (\def c -> Tuple.mapFirst (Tuple.pair def) (member (defName def) (defType def) c)) ctx1 funcDefs
             in
-            ( TOpt.Cycle names newValueDefs newFuncDefs deps, ctx2 )
+            ( Group names values functions deps, ctx2 )
 
         TOpt.Manager ->
-            ( TOpt.Manager, ctx )
+            ( Done TOpt.Manager, ctx )
 
         TOpt.PortIncoming meta ->
-            Tuple.mapFirst TOpt.PortIncoming (rewriteMeta ctx meta)
+            Tuple.mapFirst (TOpt.PortIncoming >> Done) (rewriteMeta ctx meta)
 
         TOpt.PortOutgoing meta ->
-            Tuple.mapFirst TOpt.PortOutgoing (rewriteMeta ctx meta)
+            Tuple.mapFirst (TOpt.PortOutgoing >> Done) (rewriteMeta ctx meta)
+
+
+{-| Assigns the ids of what the stub has of a node, in the order in which `rewriteHead` does
+it for the node.
+-}
+rewriteShape : (Name -> SolverRoots.SchemeRootsForDef) -> Ctx -> Stub.Shape SharedType.Var -> ( Head, Ctx )
+rewriteShape rootsOfMember ctx shape =
+    let
+        member : Stub.Member SharedType.Var -> Ctx -> ( Stub.Member TypeIds.MVarId, Ctx )
+        member m c =
+            begin { c | env = Dict.empty, schemeRootsForDef = rootsOfMember m.name } m.tipe
+                |> Tuple.mapFirst (\begun -> { name = m.name, tipe = begun.tipe, callee = m.callee })
+    in
+    case shape of
+        Stub.Whole node ->
+            rewriteHead rootsOfMember ctx node
+
+        Stub.Body definition ->
+            begin ctx definition.tipe
+                |> Tuple.mapFirst
+                    (\begun ->
+                        OutsideHead (Stub.Body { tipe = begun.tipe, tracked = definition.tracked, callee = definition.callee, names = definition.names })
+                    )
+
+        Stub.Group cycle ->
+            let
+                ( values, ctx1 ) =
+                    mapAccum member ctx cycle.values
+
+                ( functions, ctx2 ) =
+                    mapAccum member ctx1 cycle.functions
+            in
+            ( OutsideHead (Stub.Group { members = cycle.members, values = values, functions = functions, names = cycle.names }), ctx2 )
+
+
+{-| Assigns the ids of a definition's type in the scope of the context.
+-}
+begin : Ctx -> Can.Type SharedType.Var -> ( Begun, Ctx )
+begin ctx tipe =
+    let
+        ( newType, ctx1 ) =
+            rewriteCanTypeTop ctx tipe
+    in
+    ( { tipe = newType, env = ctx1.env }, ctx1 )
+
+
+{-| Assigns the ids of the bodies of a node, each in the scope that its type began.
+-}
+rewriteBody : (Name -> SolverRoots.SchemeRootsForDef) -> Ctx -> Head -> ( TOpt.Node TypeIds.MVarId, Ctx )
+rewriteBody rootsOfMember ctx head =
+    case head of
+        Done node ->
+            ( node, ctx )
+
+        OutsideHead _ ->
+            crash "AssignMVarIds.rewriteBody: a definition whose body is not loaded"
+
+        Definition maybeRegion expr deps tvar begun ->
+            let
+                meta : TOpt.Meta TypeIds.MVarId
+                meta =
+                    { tipe = begun.tipe, tvar = tvar }
+            in
+            rewriteExpr { ctx | env = begun.env } expr
+                |> Tuple.mapFirst
+                    (\body ->
+                        case maybeRegion of
+                            Just region ->
+                                TOpt.TrackedDefine region body deps meta
+
+                            Nothing ->
+                                TOpt.Define body deps meta
+                    )
+
+        Group names values functions deps ->
+            let
+                scope : Name -> Begun -> Ctx -> Ctx
+                scope name begun c =
+                    { c | env = begun.env, schemeRootsForDef = rootsOfMember name }
+
+                ( newValues, ctx1 ) =
+                    mapAccum
+                        (\( name, expr, begun ) c ->
+                            let
+                                c1 =
+                                    scope name begun c
+                            in
+                            Tuple.mapFirst (Tuple.pair name) (rewriteExpr { c1 | given = Just begun.tipe } expr)
+                        )
+                        ctx
+                        values
+
+                ( newFunctions, ctx2 ) =
+                    mapAccum (\( def, begun ) c -> rewriteDefBody (scope (defName def) begun c) def begun.tipe) ctx1 functions
+            in
+            ( TOpt.Cycle names newValues newFunctions deps, ctx2 )
+
+
+{-| Maps a list from its first element to its last, handing on the context.
+-}
+mapAccum : (a -> Ctx -> ( b, Ctx )) -> Ctx -> List a -> ( List b, Ctx )
+mapAccum f ctx list =
+    List.foldl
+        (\x ( acc, c ) ->
+            case f x c of
+                ( y, c1 ) ->
+                    ( y :: acc, c1 )
+        )
+        ( [], ctx )
+        list
+        |> Tuple.mapFirst List.reverse
 
 
 
@@ -611,15 +1081,21 @@ rewriteNode rootsOfMember ctx node =
 -- ============================================================================
 
 
-{-| Returns `meta` with ids assigned in its type; its `tvar` is kept.
+{-| Returns `meta` with ids assigned in its type; its `tvar` is kept. The type is
+the one that the context has for this place (`Ctx.given`), if there is one.
 -}
 rewriteMeta : Ctx -> TOpt.Meta SharedType.Var -> ( TOpt.Meta TypeIds.MVarId, Ctx )
 rewriteMeta ctx meta =
-    let
-        ( newType, ctx1 ) =
-            rewriteCanTypeTop ctx meta.tipe
-    in
-    ( { tipe = newType, tvar = meta.tvar }, ctx1 )
+    case ctx.given of
+        Just tipe ->
+            ( { tipe = tipe, tvar = meta.tvar }, { ctx | given = Nothing } )
+
+        Nothing ->
+            let
+                ( newType, ctx1 ) =
+                    rewriteCanTypeTop ctx meta.tipe
+            in
+            ( { tipe = newType, tvar = meta.tvar }, ctx1 )
 
 
 
@@ -1058,40 +1534,6 @@ rewriteDataMapExprs ctx dmap =
         dmap
 
 
-{-| Returns a `Cycle`'s value definitions with ids assigned, each in a new scope.
--}
-rewriteValueDefs : (Name -> SolverRoots.SchemeRootsForDef) -> Ctx -> List ( Name, TOpt.Expr SharedType.Var ) -> ( List ( Name, TOpt.Expr TypeIds.MVarId ), Ctx )
-rewriteValueDefs rootsOfMember ctx defs =
-    List.foldl
-        (\( name, expr ) ( acc, outerCtx ) ->
-            let
-                ( newExpr, outerCtx1 ) =
-                    withFreshBinding outerCtx (\bindingCtx -> rewriteExpr { bindingCtx | schemeRootsForDef = rootsOfMember name } expr)
-            in
-            ( ( name, newExpr ) :: acc, outerCtx1 )
-        )
-        ( [], ctx )
-        defs
-        |> Tuple.mapFirst List.reverse
-
-
-{-| Returns a `Cycle`'s function definitions with ids assigned, each in a new scope.
--}
-rewriteFuncDefs : (Name -> SolverRoots.SchemeRootsForDef) -> Ctx -> List (TOpt.Def SharedType.Var) -> ( List (TOpt.Def TypeIds.MVarId), Ctx )
-rewriteFuncDefs rootsOfMember ctx defs =
-    List.foldl
-        (\d ( acc, c ) ->
-            let
-                ( newD, c1 ) =
-                    withFreshBinding c (\bindingCtx -> rewriteDef { bindingCtx | schemeRootsForDef = rootsOfMember (defName d) } d)
-            in
-            ( newD :: acc, c1 )
-        )
-        ( [], ctx )
-        defs
-        |> Tuple.mapFirst List.reverse
-
-
 {-| Returns the name a definition binds.
 -}
 defName : TOpt.Def a -> Name
@@ -1109,29 +1551,44 @@ first, then any arguments, then its body. A `TailDef`'s `tvar` is kept.
 -}
 rewriteDef : Ctx -> TOpt.Def SharedType.Var -> ( TOpt.Def TypeIds.MVarId, Ctx )
 rewriteDef ctx def =
+    let
+        ( newType, ctx1 ) =
+            rewriteCanTypeTop ctx (defType def)
+    in
+    rewriteDefBody ctx1 def newType
+
+
+{-| Returns the type of a definition.
+-}
+defType : TOpt.Def id -> Can.Type id
+defType def =
     case def of
-        TOpt.Def region name body canType ->
+        TOpt.Def _ _ _ tipe ->
+            tipe
+
+        TOpt.TailDef _ _ _ _ tipe _ ->
+            tipe
+
+
+{-| Returns the definition with `newType` for its type, and ids assigned to any
+arguments and then to its body.
+-}
+rewriteDefBody : Ctx -> TOpt.Def SharedType.Var -> Can.Type TypeIds.MVarId -> ( TOpt.Def TypeIds.MVarId, Ctx )
+rewriteDefBody ctx def newType =
+    case def of
+        TOpt.Def region name body _ ->
+            rewriteExpr ctx body
+                |> Tuple.mapFirst (\newBody -> TOpt.Def region name newBody newType)
+
+        TOpt.TailDef region name args body _ maybeTvar ->
             let
-                ( newType, ctx1 ) =
-                    rewriteCanTypeTop ctx canType
+                ( newArgs, ctx1 ) =
+                    rewriteTrackedArgs ctx args
 
                 ( newBody, ctx2 ) =
                     rewriteExpr ctx1 body
             in
-            ( TOpt.Def region name newBody newType, ctx2 )
-
-        TOpt.TailDef region name args body canType maybeTvar ->
-            let
-                ( newType, ctx1 ) =
-                    rewriteCanTypeTop ctx canType
-
-                ( newArgs, ctx2 ) =
-                    rewriteTrackedArgs ctx1 args
-
-                ( newBody, ctx3 ) =
-                    rewriteExpr ctx2 body
-            in
-            ( TOpt.TailDef region name newArgs newBody newType maybeTvar, ctx3 )
+            ( TOpt.TailDef region name newArgs newBody newType maybeTvar, ctx2 )
 
 
 {-| Returns the destructor with ids assigned in its type.
@@ -1405,7 +1862,7 @@ otherwise by rewriting it. Without solver roots it is rewritten each time.
 rewriteShared : Int -> Can.Type SharedType.Var -> Ctx -> ( Can.Type TypeIds.MVarId, Ctx )
 rewriteShared row tipe ctx =
     if ctx.useSolverRoots then
-        case Dict.get row (sharedTypesOf ctx) of
+        case Dict.get row ctx.state.sharedTypes of
             Just rewritten ->
                 ( rewritten, ctx )
 
@@ -1421,25 +1878,13 @@ rewriteShared row tipe ctx =
                 , { ctx1
                     | state =
                         { st
-                            | sharedModule = ctx.moduleKey
-                            , sharedTypes = Dict.insert row rewritten (sharedTypesOf ctx1)
+                            | sharedTypes = Dict.insert row rewritten st.sharedTypes
                         }
                   }
                 )
 
     else
         rewriteCanType ctx tipe
-
-
-{-| Returns the shared types already rewritten in the current module, by row.
--}
-sharedTypesOf : Ctx -> Dict Int (Can.Type TypeIds.MVarId)
-sharedTypesOf ctx =
-    if ctx.state.sharedModule == ctx.moduleKey then
-        ctx.state.sharedTypes
-
-    else
-        Dict.empty
 
 
 {-| Returns the types with ids assigned, in order.

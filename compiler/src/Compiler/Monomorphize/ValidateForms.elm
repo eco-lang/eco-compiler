@@ -429,7 +429,7 @@ checkExpr ctx expr acc =
 
         Mono.MonoDestruct (Mono.MonoDestructor name path bound) body t ->
             same ctx "destructured value" (Mono.getMonoPathType path) bound (checkPath ctx path acc)
-                |> into (bind name bound ctx) "body of a destructuring" body (resultOf t (Mono.typeOf body))
+                |> into (bind name bound ctx) "body of a destructuring" body t
 
         Mono.MonoCase _ _ decider jumps t ->
             List.foldl (\( _, value ) -> into ctx "branch" value t) (checkDecider ctx t decider acc) jumps
@@ -481,24 +481,6 @@ boundBy def =
 
         Mono.MonoTailDef name params value ->
             ( name, Mono.mFunction Mono.topSynth (List.map Tuple.second params) (Mono.typeOf value) )
-
-
-{-| Returns the type to compare with `body`, the type of the expression that a destructuring
-labelled `label` is around. Where a function takes apart its first argument and has an alias of a
-function type as its result, the label can be that alias, though the body is what the function
-returns after its last argument.
--}
-resultOf : Mono.MonoType -> Mono.MonoType -> Mono.MonoType
-resultOf label body =
-    case ( label, body ) of
-        ( Mono.MFunction _ _ _, Mono.MFunction _ _ _ ) ->
-            label
-
-        ( Mono.MFunction _ _ _, _ ) ->
-            Tuple.second (Mono.decomposeFunctionType label)
-
-        _ ->
-            label
 
 
 {-| Adds the faults inside `expr`, and those of its value where a value of type `t` is wanted.

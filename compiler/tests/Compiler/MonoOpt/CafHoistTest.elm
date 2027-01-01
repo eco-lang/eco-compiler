@@ -376,6 +376,7 @@ testGraph =
                     ]
             , countByGlobal = Kv.empty
             , lambdaPlaces = Dict.empty
+            , unfiled = Array.empty
             , unitModules = Dict.empty
             , symbols = Array.empty
             }
@@ -517,6 +518,7 @@ debugGraph =
                     Array.fromList (List.map (\n -> Just ( Mono.Global home n, fnTy )) names)
                 , countByGlobal = Kv.empty
                 , lambdaPlaces = Dict.empty
+                , unfiled = Array.empty
                 , unitModules = Dict.empty
                 , symbols = Array.empty
                 }
@@ -735,6 +737,7 @@ dataGraph closed =
                         ]
                 , countByGlobal = Kv.empty
                 , lambdaPlaces = Dict.empty
+                , unfiled = Array.empty
                 , unitModules = Dict.empty
                 , symbols = Array.empty
                 }

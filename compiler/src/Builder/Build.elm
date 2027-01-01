@@ -1,5 +1,5 @@
 module Builder.Build exposing
-    ( Artifacts(..), ArtifactsData, BResult, Module(..), Root(..)
+    ( Artifacts(..), ArtifactsData, BResult, Module(..), Root(..), TypedModule, encodedTyped
     , CachedInterface(..), Dependencies
     , DocsGoal, keepDocs, ignoreDocs, writeDocs
     , fromExposed, fromPaths, fromPathsWith, CacheMode(..)
@@ -80,7 +80,7 @@ status and result MVars are dropped once their values have been read.
 
 # Build Results
 
-@docs Artifacts, ArtifactsData, BResult, Module, Root
+@docs Artifacts, ArtifactsData, BResult, Module, Root, TypedModule, encodedTyped
 
 
 # Module Status
@@ -550,7 +550,7 @@ type Artifacts
 `Fresh` is a module compiled in this build, including an outside root. It
 carries its interface; its erased graph, which on a typed build is the stub
 `Compiler.IR.Optimized.typedPathStub` returns; and its typed graph and type
-environment together, `Nothing` on an untyped build.
+environment together (`TypedModule`), `Nothing` on an untyped build.
 
 `Cached` is a module reused from disk without compiling. Its `Bool` says
 whether it defines `main`, its `String` is the hash that its artifact must have
@@ -559,8 +559,25 @@ whether it defines `main`, its `String` is the hash that its artifact must have
 
 -}
 type Module
-    = Fresh ModuleName.Raw I.Interface Opt.LocalGraph (Maybe TMod.TypedModuleArtifact)
+    = Fresh ModuleName.Raw I.Interface Opt.LocalGraph (Maybe TypedModule)
     | Cached ModuleName.Raw Bool String (MVar CachedInterface)
+
+
+{-| The typed graph and type environment of a module compiled in this build.
+
+`encoded` has the bytes of the module's `.ecot` file when this build has made them,
+which it does where it writes the file (`writeObjects`): they are what
+`TMod.typedModuleArtifactEncoder` gives for these very two fields. Whoever needs the
+bytes later in the build takes them from here and does not encode the module again
+(`encodedTyped`, BUILD\_007). So a record that is made with another graph or environment
+has `Nothing` here.
+
+-}
+type alias TypedModule =
+    { typedGraph : TOpt.LocalGraph Name
+    , typeEnv : TypeEnv.ModuleTypeEnv
+    , encoded : Maybe Bytes
+    }
 
 
 {-| The interfaces of the dependencies' modules, keyed by canonical module name.
@@ -1178,8 +1195,8 @@ its parsed code.
 
 -}
 type BResult
-    = RNew Details.Local I.Interface Opt.LocalGraph (Maybe TMod.TypedModuleArtifact) (Maybe Docs.Module)
-    | RSame Details.Local I.Interface Opt.LocalGraph (Maybe TMod.TypedModuleArtifact) (Maybe Docs.Module)
+    = RNew Details.Local I.Interface Opt.LocalGraph (Maybe TypedModule) (Maybe Docs.Module)
+    | RSame Details.Local I.Interface Opt.LocalGraph (Maybe TypedModule) (Maybe Docs.Module)
     | RCached Details.Local Bool (MVar CachedInterface)
     | RNotFound Import.Problem
     | RProblem ModuleError.Module
@@ -2174,7 +2191,8 @@ checkInside name p1 status =
 
 {-| Compiles a module whose source changed, as `compile` does. When its typed artifact is the
 old one with other source positions, that is noted beside it (`Builder.MovedModule`). An
-edit that moves lines leaves the interface as it was, so only `RSame` is looked at.
+edit that moves lines leaves the interface as it was, so only `RSame` is looked at. The
+new artifact is compared as the bytes that were written for it.
 -}
 compileChanged : Env -> DocsNeed -> FilePath -> File.Time -> Details.Local -> String -> Dict ModuleName.Raw I.Interface -> Src.Module -> Task Never BResult
 compileChanged ((Env envData) as env) docsNeed path time local source ifaces modul =
@@ -2188,7 +2206,7 @@ compileChanged ((Env envData) as env) docsNeed path time local source ifaces mod
                                 (\result ->
                                     case ( before, result ) of
                                         ( Just old, RSame _ _ _ (Just typed) _ ) ->
-                                            MovedModule.compiledAgain envData.root envData.maybeBuildDir (Src.getName modul) old (Bytes.Encode.encode (TMod.typedModuleArtifactEncoder typed))
+                                            MovedModule.compiledAgain envData.root envData.maybeBuildDir (Src.getName modul) old (encodedTyped typed)
                                                 |> Task.map (\_ -> result)
 
                                         _ ->
@@ -2198,6 +2216,19 @@ compileChanged ((Env envData) as env) docsNeed path time local source ifaces mod
 
         _ ->
             compile env docsNeed path time local source ifaces modul
+
+
+{-| Returns the bytes that the `.ecot` file of a module compiled in this build has: those
+that were made for the file, and, for a module of which the build wrote none, made here.
+-}
+encodedTyped : TypedModule -> Bytes
+encodedTyped typed =
+    case typed.encoded of
+        Just bytes ->
+            bytes
+
+        Nothing ->
+            Bytes.Encode.encode (TMod.typedModuleArtifactEncoder { typedGraph = typed.typedGraph, typeEnv = typed.typeEnv })
 
 
 {-| Compiles a module from `source` against `ifaces` and returns `RNew`,
@@ -2400,6 +2431,12 @@ handleCompileResult key root maybeBuildDir cacheMode pkg docsNeed path time sour
 `RNew` when its interface differs from the `.eci` file on disk, or none could
 be read, and `RSame` otherwise.
 
+The interface is the one on disk exactly when the bytes that it is written as have
+the hash of the bytes of that file (BUILD\_008). The old file is not decoded: its hash
+is what the entries of the importers record and are compared with (BUILD\_001), so no
+other sameness counts in a later build. A file with other bytes, a damaged one or one in
+another encoding among them, is written again.
+
 Nothing is written in `OneShot` mode, and otherwise the `.eci` file is written
 only when the interface changed. It is written before the `.eco` or `.ecot`
 file. The details entry in the result records the hashes of both, so a later build does
@@ -2413,25 +2450,23 @@ writeObjectsAndFinalizeCompile ctx =
         eciPath =
             Stuff.eciWithBuildDir ctx.root ctx.maybeBuildDir ctx.name
 
-        -- A damaged file is no news: it is written again.
-        readOld : Bytes -> Maybe ( String, I.Interface )
-        readOld bytes =
-            Bytes.Decode.decode I.interfaceDecoder bytes |> Maybe.map (Tuple.pair (Eco.Hash.bytes128 bytes))
+        -- What the `.eci` file of the module is to hold, and the hash that the entry records.
+        bytes : Bytes
+        bytes =
+            Bytes.Encode.encode (I.interfaceEncoder ctx.iface)
+
+        hash : String
+        hash =
+            Eco.Hash.bytes128 bytes
     in
     Utils.readBytesIfPossible eciPath
-        |> Task.map (Maybe.andThen readOld)
         |> Task.andThen
             (\maybeOld ->
-                case maybeOld of
-                    Just ( hash, old ) ->
-                        if old == ctx.iface then
-                            Task.succeed (\artifact -> buildRSame hash artifact ctx)
+                if sameInterface maybeOld hash then
+                    Task.succeed (\artifact -> buildRSame hash artifact ctx)
 
-                        else
-                            writeInterface ctx eciPath |> Task.map (\newHash artifact -> buildRNew newHash artifact ctx)
-
-                    Nothing ->
-                        writeInterface ctx eciPath |> Task.map (\newHash artifact -> buildRNew newHash artifact ctx)
+                else
+                    writeInterface ctx.cacheMode eciPath bytes |> Task.map (\_ artifact -> buildRNew hash artifact ctx)
             )
         |> Task.andThen
             (\toResult ->
@@ -2444,49 +2479,78 @@ writeObjectsAndFinalizeCompile ctx =
             )
 
 
-{-| Writes the module's interface to `eciPath`, unless the build is `OneShot`, and
-returns the hash of its bytes either way: the modules that import this one in
-the same build are compared with it.
+{-| Tells whether the `.eci` file of a module holds the interface whose bytes have the hash
+`new`: `old` has the bytes of the file, if there is one that can be read. Hashes are
+compared, since `==` on `Bytes` does not compare them on every host.
 -}
-writeInterface : CompileResultContext -> FilePath -> Task Never String
-writeInterface ctx eciPath =
-    let
-        bytes : Bytes
-        bytes =
-            Bytes.Encode.encode (I.interfaceEncoder ctx.iface)
-    in
-    (case ctx.cacheMode of
+sameInterface : Maybe Bytes -> String -> Bool
+sameInterface old new =
+    Maybe.map Eco.Hash.bytes128 old == Just new
+
+
+{-| Writes the bytes of the module's interface to `eciPath`, unless the build is `OneShot`.
+-}
+writeInterface : CacheMode -> FilePath -> Bytes -> Task Never ()
+writeInterface cacheMode eciPath bytes =
+    case cacheMode of
         WriteCaches ->
             File.writeBinary Bytes.Encode.bytes eciPath bytes
 
         OneShot ->
             Task.succeed ()
-    )
-        |> Task.map (\_ -> Eco.Hash.bytes128 bytes)
+
+
+{-| What `writeObjects` wrote: the hash of the bytes of the module's artifact, and those
+bytes when the artifact is a typed one. A build that wrote nothing has the empty string,
+which is no file's hash, and no bytes.
+-}
+type alias Written =
+    { hash : String
+    , encoded : Maybe Bytes
+    }
 
 
 {-| Writes the module's artifact on a build that writes caches, and returns the hash of its
 bytes. That is the `.ecot` file, holding the typed graph and type environment, on a typed
 build, one with typed objects, and the `.eco` file on an untyped one. A `OneShot` build
 stores no entry and gets the empty string, which is no file's hash.
+
+The typed artifact is encoded here and nowhere else in the build: the bytes that are
+written go on with the module (`TypedModule.encoded`).
+
 -}
-writeObjects : CompileResultContext -> Task Never String
+writeObjects : CompileResultContext -> Task Never Written
 writeObjects ctx =
     case ( ctx.cacheMode, ctx.typed ) of
         ( OneShot, _ ) ->
-            Task.succeed ""
+            Task.succeed { hash = "", encoded = Nothing }
 
         ( WriteCaches, Just artifact ) ->
-            File.writeBinaryHashed TMod.typedModuleArtifactEncoder (Stuff.ecotWithBuildDir ctx.root ctx.maybeBuildDir ctx.name) artifact
+            let
+                bytes : Bytes
+                bytes =
+                    Bytes.Encode.encode (TMod.typedModuleArtifactEncoder artifact)
+            in
+            File.writeBinaryHashed Bytes.Encode.bytes (Stuff.ecotWithBuildDir ctx.root ctx.maybeBuildDir ctx.name) bytes
+                |> Task.map (\hash -> { hash = hash, encoded = Just bytes })
 
         ( WriteCaches, Nothing ) ->
             File.writeBinaryHashed Opt.localGraphEncoder (Stuff.ecoWithBuildDir ctx.root ctx.maybeBuildDir ctx.name) ctx.objects
+                |> Task.map (\hash -> { hash = hash, encoded = Nothing })
+
+
+{-| Returns the typed graph and type environment of the module of `ctx`, if it has them,
+with the bytes that were written for them.
+-}
+typedOf : Written -> CompileResultContext -> Maybe TypedModule
+typedOf written ctx =
+    Maybe.map (\artifact -> { typedGraph = artifact.typedGraph, typeEnv = artifact.typeEnv, encoded = written.encoded }) ctx.typed
 
 
 {-| Returns `RSame` with a details entry that records `interface` as the hash of
-the module's interface and `artifact` as that of its artifact.
+the module's interface and that of `artifact` as the hash of its artifact.
 -}
-buildRSame : String -> String -> CompileResultContext -> BResult
+buildRSame : String -> Written -> CompileResultContext -> BResult
 buildRSame interface artifact ctx =
     let
         local =
@@ -2495,17 +2559,17 @@ buildRSame interface artifact ctx =
                 , deps = ctx.deps
                 , hasMain = ctx.main
                 , interface = interface
-                , artifact = artifact
+                , artifact = artifact.hash
                 , imports = ctx.imports
                 }
     in
-    RSame local ctx.iface ctx.objects ctx.typed ctx.docs
+    RSame local ctx.iface ctx.objects (typedOf artifact ctx) ctx.docs
 
 
 {-| Returns `RNew` with a details entry that records `interface` as the hash of
-the module's interface and `artifact` as that of its artifact.
+the module's interface and that of `artifact` as the hash of its artifact.
 -}
-buildRNew : String -> String -> CompileResultContext -> BResult
+buildRNew : String -> Written -> CompileResultContext -> BResult
 buildRNew interface artifact ctx =
     let
         local =
@@ -2514,11 +2578,11 @@ buildRNew interface artifact ctx =
                 , deps = ctx.deps
                 , hasMain = ctx.main
                 , interface = interface
-                , artifact = artifact
+                , artifact = artifact.hash
                 , imports = ctx.imports
                 }
     in
-    RNew local ctx.iface ctx.objects ctx.typed ctx.docs
+    RNew local ctx.iface ctx.objects (typedOf artifact ctx) ctx.docs
 
 
 {-| Compiles a module through the typed pipeline and handles the outcome (see
@@ -3224,7 +3288,7 @@ errors or is blocked, or a cached interface could not be read.
 -}
 type RootResult
     = RInside ModuleName.Raw
-    | ROutsideOk ModuleName.Raw I.Interface Opt.LocalGraph (Maybe TMod.TypedModuleArtifact)
+    | ROutsideOk ModuleName.Raw I.Interface Opt.LocalGraph (Maybe TypedModule)
     | ROutsideErr ModuleError.Module
     | ROutsideBlocked
 
@@ -3292,7 +3356,7 @@ compileOutside (Env envData) path time source ifaces modul =
                             Reporting.report envData.key Reporting.BDone
                                 |> Task.map
                                     (\_ ->
-                                        ROutsideOk name (I.fromModule pkg typedArtifacts.canonical typedArtifacts.annotations) typedArtifacts.objects (Just { typedGraph = typedArtifacts.typedObjects, typeEnv = typedArtifacts.typeEnv })
+                                        ROutsideOk name (I.fromModule pkg typedArtifacts.canonical typedArtifacts.annotations) typedArtifacts.objects (Just { typedGraph = typedArtifacts.typedObjects, typeEnv = typedArtifacts.typeEnv, encoded = Nothing })
                                     )
 
                         Err errors ->
@@ -3331,7 +3395,7 @@ Each root's module is also among the artifacts' `modules`.
 -}
 type Root
     = Inside ModuleName.Raw
-    | Outside ModuleName.Raw I.Interface Opt.LocalGraph (Maybe TMod.TypedModuleArtifact)
+    | Outside ModuleName.Raw I.Interface Opt.LocalGraph (Maybe TypedModule)
 
 
 {-| Returns the artifacts of a build from paths, or why there are none, as
@@ -3521,6 +3585,21 @@ dictRawMVarBResultEncoder =
     BE.stdDict ModuleName.rawEncoder Utils.mVarEncoder
 
 
+{-| Encodes the typed graph and type environment of a module, as its `.ecot` file has
+them. The bytes of that file, which the module may carry, are the same and are left out.
+-}
+typedModuleEncoder : TypedModule -> Bytes.Encode.Encoder
+typedModuleEncoder typed =
+    TMod.typedModuleArtifactEncoder { typedGraph = typed.typedGraph, typeEnv = typed.typeEnv }
+
+
+{-| A decoder for what `typedModuleEncoder` writes.
+-}
+typedModuleDecoder : Bytes.Decode.Decoder TypedModule
+typedModuleDecoder =
+    Bytes.Decode.map (\artifact -> { typedGraph = artifact.typedGraph, typeEnv = artifact.typeEnv, encoded = Nothing }) TMod.typedModuleArtifactDecoder
+
+
 {-| Encodes a module result, tagged 0 to 7 in constructor order.
 -}
 bResultEncoder : BResult -> Bytes.Encode.Encoder
@@ -3532,7 +3611,7 @@ bResultEncoder bResult =
                 , Details.localEncoder local
                 , I.interfaceEncoder iface
                 , Opt.localGraphEncoder objects
-                , BE.maybe TMod.typedModuleArtifactEncoder typed
+                , BE.maybe typedModuleEncoder typed
                 , BE.maybe Docs.bytesModuleEncoder docs
                 ]
 
@@ -3542,7 +3621,7 @@ bResultEncoder bResult =
                 , Details.localEncoder local
                 , I.interfaceEncoder iface
                 , Opt.localGraphEncoder objects
-                , BE.maybe TMod.typedModuleArtifactEncoder typed
+                , BE.maybe typedModuleEncoder typed
                 , BE.maybe Docs.bytesModuleEncoder docs
                 ]
 
@@ -3595,7 +3674,7 @@ bResultDecoder =
                             Details.localDecoder
                             I.interfaceDecoder
                             Opt.localGraphDecoder
-                            (BD.maybe TMod.typedModuleArtifactDecoder)
+                            (BD.maybe typedModuleDecoder)
                             (BD.maybe Docs.bytesModuleDecoder)
 
                     1 ->
@@ -3603,7 +3682,7 @@ bResultDecoder =
                             Details.localDecoder
                             I.interfaceDecoder
                             Opt.localGraphDecoder
-                            (BD.maybe TMod.typedModuleArtifactDecoder)
+                            (BD.maybe typedModuleDecoder)
                             (BD.maybe Docs.bytesModuleDecoder)
 
                     2 ->
@@ -3828,7 +3907,7 @@ rootResultEncoder rootResult =
                 , ModuleName.rawEncoder name
                 , I.interfaceEncoder iface
                 , Opt.localGraphEncoder objs
-                , BE.maybe TMod.typedModuleArtifactEncoder typed
+                , BE.maybe typedModuleEncoder typed
                 ]
 
         ROutsideErr err ->
@@ -3857,7 +3936,7 @@ rootResultDecoder =
                             ModuleName.rawDecoder
                             I.interfaceDecoder
                             Opt.localGraphDecoder
-                            (BD.maybe TMod.typedModuleArtifactDecoder)
+                            (BD.maybe typedModuleDecoder)
 
                     2 ->
                         Bytes.Decode.map ROutsideErr ModuleError.moduleDecoder

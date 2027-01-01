@@ -5,7 +5,8 @@ something else. Most sections are the same bytes in both. Only the others are lo
 
 What is compared of a specialization is what its record says it was made into, not why: a definition that was changed and still gives the same node is no
 change. The members of lambda sets in a record are compared by the hashes that name them after the monomorphizer (`StoredNames.Token`), as those depend on
-the definitions of other modules.
+the definitions of other modules. The files hold a hash of each section and a digest of each specialization that say this (`SpecState.saidsOf`), so the
+comparison reads only the sections that differ, and digests nothing.
 
 @docs Changes, noChanges, between
 
@@ -13,13 +14,10 @@ the definitions of other modules.
 
 import Array exposing (Array)
 import Bytes exposing (Bytes)
-import Compiler.Core.StableHash as StableHash
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
-import Compiler.Facts.Hashes as Hashes
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.StableNames as StableNames
-import Compiler.Monomorphize.Solver.SpecCodec as Codec exposing (Row(..))
 import Compiler.Monomorphize.Solver.SpecState as SpecState
 import Compiler.Monomorphize.Solver.StoredNames as StoredNames
 import Dict exposing (Dict)
@@ -49,7 +47,7 @@ noChanges =
     { homes = Set.empty, symbols = Dict.empty, globals = [] }
 
 
-{-| A specialization in a section. `said` is a hash of its record and of what became of it.
+{-| A specialization in a section. `said` is the digest of its record and of what became of it (`SpecState.saidsOf`).
 -}
 type alias Entry =
     { global : Mono.Global
@@ -60,6 +58,11 @@ type alias Entry =
 
 
 {-| Returns the changes from the first file to the second, or `Nothing` when one of them cannot be read.
+
+Two sections with the same two hashes are the same and are not read. In the others, two specializations with
+the same key, the same digest and the same hash for their name are the same. So nothing is digested here: the
+files bring the hashes and the digests (`SpecState.FileSection`).
+
 -}
 between : Bytes -> Bytes -> Maybe Changes
 between before after =
@@ -70,9 +73,13 @@ between before after =
                 sectionsOf file =
                     Dict.fromList (List.map (\section -> ( section.home, section )) file.sections)
 
+                hashesOf : SpecState.FileSection -> ( String, String )
+                hashesOf section =
+                    ( section.recordsHash, section.namesHash )
+
                 compare_ : String -> Maybe SpecState.FileSection -> Maybe SpecState.FileSection -> Maybe Changes -> Maybe Changes
                 compare_ home a b acc =
-                    if Maybe.map .records a == Maybe.map .records b && Maybe.map .names a == Maybe.map .names b then
+                    if Maybe.map hashesOf a == Maybe.map hashesOf b then
                         acc
 
                     else
@@ -118,7 +125,8 @@ addSection home old new changes =
         { changes | homes = Set.insert home changes.homes }
 
 
-{-| Returns the specializations of a section that are in the final graph, by their filing keys.
+{-| Returns the specializations of a section that are in the final graph, by their filing keys. It returns `Nothing` for a
+section that cannot be read, and for one that has not one digest for each of its specializations.
 -}
 entriesOf : Maybe SpecState.FileSection -> Maybe (Dict ( Int, Int ) Entry)
 entriesOf maybeSection =
@@ -126,81 +134,36 @@ entriesOf maybeSection =
         Nothing ->
             Just Dict.empty
 
-        Just { records, names } ->
-            Maybe.map2 entriesIn (SpecState.parseSection records) (StoredNames.parseNames names)
+        Just { records, names, said } ->
+            Maybe.map3 entriesIn (SpecState.parseSection records) (StoredNames.parseNames names) (SpecState.parseSaids said)
+                |> Maybe.andThen identity
 
 
-entriesIn : SpecState.Section -> StoredNames.Names -> Dict ( Int, Int ) Entry
-entriesIn section names =
+entriesIn : SpecState.Section -> StoredNames.Names -> List ( Int, Int ) -> Maybe (Dict ( Int, Int ) Entry)
+entriesIn section names saids =
     let
         strings : Array String
         strings =
             Array.fromList section.strings
 
-        texts : Array ( Int, Int )
-        texts =
-            (Hashes.tableOf section.strings []).strings
-
-        -- The tokens are those of the rows that are members, in order.
-        digests : Array ( Int, Int )
-        digests =
-            List.foldl
-                (\row ( acc, tokens ) ->
-                    case ( Codec.isMember row, tokens ) of
-                        ( True, (Just token) :: rest ) ->
-                            ( Array.push (StableHash.finishW (StableHash.initW |> StableHash.stringW "member" |> StableHash.intW token.hash)) acc, rest )
-
-                        ( True, Nothing :: rest ) ->
-                            ( Array.push (Hashes.digestOf texts acc row) acc, rest )
-
-                        _ ->
-                            ( Array.push (Hashes.digestOf texts acc row) acc, tokens )
-                )
-                ( Array.empty, names.members )
-                section.rows
-                |> Tuple.first
-
-        keys : Array ( Int, Int )
-        keys =
-            Array.fromList (List.map .key section.specs ++ section.outside)
-
         unitStrings : Array String
         unitStrings =
             Array.fromList (section.strings ++ names.strings)
 
-        links : Hashes.Links
-        links =
-            { stringOf = Hashes.digestIn texts
-            , rowOf = Hashes.digestIn digests
-            , nameOf = Hashes.digestIn keys
-            , closureOf = String.fromInt
-            }
-
-        said : SpecState.Stored -> StoredNames.Name -> ( Int, Int )
-        said spec name =
-            StableHash.initW
-                |> StableHash.stringW (Maybe.withDefault "" (Maybe.andThen (\i -> Array.get i unitStrings) name.unit))
-                |> (case spec.body of
-                        Just body ->
-                            StableHash.intW body.lambdas
-                                >> StableHash.intW (List.length body.refs)
-                                >> Hashes.itemHash links { rows = body.completed :: body.rows, strings = body.strings, specs = body.refs ++ body.specs, blob = body.blob } []
-
-                        Nothing ->
-                            StableHash.intW -1
-                   )
-                |> StableHash.finishW
-
-        add : SpecState.Stored -> StoredNames.Name -> Dict ( Int, Int ) Entry -> Dict ( Int, Int ) Entry
-        add spec name acc =
+        add : SpecState.Stored -> StoredNames.Name -> ( Int, Int ) -> Dict ( Int, Int ) Entry -> Dict ( Int, Int ) Entry
+        add spec name said acc =
             case ( name.fate, SpecState.globalOf strings spec.names ) of
                 ( StoredNames.Kept, Just global ) ->
-                    Dict.insert spec.key { global = global, hash = name.hash, place = placeOf unitStrings name.unit global, said = said spec name } acc
+                    Dict.insert spec.key { global = global, hash = name.hash, place = placeOf unitStrings name.unit global, said = said } acc
 
                 _ ->
                     acc
     in
-    List.foldl (\( spec, name ) -> add spec name) Dict.empty (List.map2 Tuple.pair section.specs names.specs)
+    if List.length saids == List.length section.specs then
+        Just (List.foldl (\( spec, name, said ) -> add spec name said) Dict.empty (List.map3 (\spec name said -> ( spec, name, said )) section.specs names.specs saids))
+
+    else
+        Nothing
 
 
 {-| Returns the module that the code of a specialization belongs to: the stored one, or else that of its global.

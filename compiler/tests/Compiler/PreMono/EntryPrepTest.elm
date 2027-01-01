@@ -24,6 +24,8 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Runtime.EcoEnvironment as EcoEnvironment
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.IR.Typed.SharedType as SharedType
+import Compiler.PreMono.AssignMVarIds as AssignMVarIds
 import Compiler.PreMono.AssignMVarIdsHelpers as AssignMVarIdsHelpers
 import Compiler.PreMono.EntryPrep as EntryPrep
 import Data.Map as DMap
@@ -78,20 +80,34 @@ environment =
 -}
 assign : Can.Type Name -> EntryPrep.Assigned
 assign tipe =
+    EntryPrep.assignIn ( True, False ) mainHome "main" (programWith tipe)
+
+
+{-| Returns what `assignInBeside` gives for the same program when the body of `main` is not loaded.
+-}
+assignWithout : Can.Type Name -> EntryPrep.Assigned
+assignWithout tipe =
+    let
+        ( outside, loaded ) =
+            AssignMVarIds.leavingOut (\_ -> True) (programWith tipe)
+    in
+    (EntryPrep.assignInBeside ( True, False ) mainHome "main" outside loaded).assigned
+
+
+{-| A program that has nothing but a `main` of type `tipe`.
+-}
+programWith : Can.Type Name -> TOpt.GlobalGraph SharedType.Var
+programWith tipe =
     let
         global =
             TOpt.Global mainHome "main"
     in
-    EntryPrep.assignIn ( True, False )
-        mainHome
-        "main"
-        (AssignMVarIdsHelpers.decodedGraph <|
-            TOpt.GlobalGraph
-                (DMap.singleton TOpt.toComparableGlobal global (TOpt.Define (TOpt.Unit { tipe = tipe, tvar = Nothing }) EverySet.empty { tipe = tipe, tvar = Nothing }))
-                Dict.empty
-                (DMap.singleton TOpt.toComparableGlobal global (Can.Forall Dict.empty tipe))
-                DMap.empty
-        )
+    AssignMVarIdsHelpers.decodedGraph <|
+        TOpt.GlobalGraph
+            (DMap.singleton TOpt.toComparableGlobal global (TOpt.Define (TOpt.Unit { tipe = tipe, tvar = Nothing }) EverySet.empty { tipe = tipe, tvar = Nothing }))
+            Dict.empty
+            (DMap.singleton TOpt.toComparableGlobal global (Can.Forall Dict.empty tipe))
+            DMap.empty
 
 
 {-| The tests, one for each kind of `main`.
@@ -140,6 +156,21 @@ suite =
         , Test.test "a main that is not a Program has no flags" <|
             \_ ->
                 Expect.equal EntryPrep.NoFlags (assign int).flags
+        , Test.test "the flags and the flags init are the same when the body of main is not loaded" <|
+            \_ ->
+                let
+                    initOf : EntryPrep.Assigned -> ( EntryPrep.Flags, Maybe (TOpt.Node TypeIds.MVarId) )
+                    initOf assigned =
+                        case assigned.graph of
+                            TOpt.GlobalGraph nodes _ _ _ ->
+                                ( assigned.flags, DMap.get TOpt.toComparableGlobal (TOpt.Global mainHome EntryPrep.flagsDecoderName) nodes )
+
+                    types : List (Can.Type Name)
+                    types =
+                        [ programOf environment, programOf int, int ]
+                in
+                List.map (assignWithout >> initOf) types
+                    |> Expect.equal (List.map (assign >> initOf) types)
         ]
 
 

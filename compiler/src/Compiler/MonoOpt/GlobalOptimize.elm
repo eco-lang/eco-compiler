@@ -182,13 +182,13 @@ cafsOf rows (Mono.MonoGraph g) =
                     if WrapCallables.isSplit node then
                         case GivenRows.idOf rows (StableNames.derivedSymbol g.registry specId StableNames.insertCafTag) of
                             Just kept ->
-                                ( { specId = specId, cafId = kept, global = WrapCallables.cafGlobal (Tuple.first (Registry.keyOf specId g.registry)), expr = expr, tipe = tipe } :: acc
+                                ( { specId = specId, cafId = kept, global = WrapCallables.cafGlobal (Registry.globalOf specId g.registry), expr = expr, tipe = tipe } :: acc
                                 , specId + 1
                                 , nextFree
                                 )
 
                             Nothing ->
-                                ( { specId = specId, cafId = nextFree, global = WrapCallables.cafGlobal (Tuple.first (Registry.keyOf specId g.registry)), expr = expr, tipe = tipe } :: acc
+                                ( { specId = specId, cafId = nextFree, global = WrapCallables.cafGlobal (Registry.globalOf specId g.registry), expr = expr, tipe = tipe } :: acc
                                 , specId + 1
                                 , nextFree + 1
                                 )
@@ -307,7 +307,7 @@ wrapTopLevelCallables rows ((Mono.MonoGraph record0) as graph) =
 
         ( wrapped, nextLambda ) =
             EachNode.foldNoted
-                (\specId node lambda -> WrapCallables.wrapNode cafOf (WrapCallables.homeOf (Tuple.first (Registry.keyOf specId registry0))) specId node lambda)
+                (\specId node lambda -> WrapCallables.wrapNode cafOf (WrapCallables.homeOf (Registry.globalOf specId registry0)) specId node lambda)
                 record0.nextLambdaIndex
                 graph
 

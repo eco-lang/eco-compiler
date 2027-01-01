@@ -1,6 +1,6 @@
 module Compiler.Monomorphize.Prune exposing
     ( pruneUnreachableSpecs, pruneAfterInline, pruneBeside, restrictToSccEdges
-    , liveSpecs, addCustomTypes, Kept, pruneTo
+    , liveSpecs, addCustomTypes, Kept, pruneTo, closedType
     )
 
 {-| Some specializations in a monomorphized graph are reached by no code: ones that
@@ -34,7 +34,7 @@ connected component (`restrictToSccEdges`).
 The solver engine knows of many specs what they contribute without their part, and makes
 `pruneUnreachableSpecs` of these.
 
-@docs liveSpecs, addCustomTypes, Kept, pruneTo
+@docs liveSpecs, addCustomTypes, Kept, pruneTo, closedType
 
 -}
 
@@ -391,6 +391,22 @@ type alias Kept =
     }
 
 
+{-| Returns a type as `pruneTo` has it in the registry of the graph.
+-}
+closedType : State.MVarEnv -> Mono.MonoType -> Mono.MonoType
+closedType mvarEnv t =
+    let
+        isNum : TypeIds.MVarId -> Bool
+        isNum mvarId =
+            State.isNumberVar mvarId mvarEnv
+    in
+    if Mono.typeHasResidualNumber isNum t then
+        Mono.resolveNumberType isNum t
+
+    else
+        t
+
+
 {-| Returns the graph with only the live specs, closed.
 
 Closing replaces every `MVar _ CNumber`, and every variable `mvarEnv` marks as
@@ -529,6 +545,16 @@ rebuild live edges closer (Mono.MonoGraph record) =
             , reverseMapping = reverseMapping1
             , countByGlobal = Kv.empty
             , symbols = oldReg.symbols
+            , unfiled =
+                Array.indexedMap
+                    (\specId entry ->
+                        if BitSet.member specId live then
+                            entry
+
+                        else
+                            Nothing
+                    )
+                    oldReg.unfiled
             , lambdaPlaces = oldReg.lambdaPlaces
             , unitModules = oldReg.unitModules
             }

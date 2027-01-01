@@ -108,6 +108,7 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Kernel.Abi as KernelAbiTable
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.IR.Typed.Stub as Stub
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (Failure(..))
 import Compiler.Monomorphize.Solver.KernelSetFacts as KernelSetFacts
@@ -136,6 +137,9 @@ preferred over the target's. A global that is a cycle group's handle rather
 than a member gets a trivial placeholder. With LSS disabled the result is
 `Engine.trivialSignature` and nothing is memoized. Asking for a member of a
 unit still being inferred aborts with an `EngineBug`.
+
+A definition of a module that is not decoded is not inferred: it has its signature from the definitions
+file (`Compiler.Monomorphize.Solver.DefFacts`), and the compiler stops if it does not.
 
 -}
 signatureFor : TOpt.Global -> Engine.S -> ( Engine.LssSignature, Engine.S )
@@ -2689,7 +2693,7 @@ gives 1.
 -}
 declaredArityOf : TOpt.Global -> Engine.S -> Int
 declaredArityOf ((TOpt.Global _ name) as g) s =
-    declaredArityOfNode name (Engine.ifaceNodeOf g s.env) s
+    declaredArityOfSlot name (Engine.ifaceOf g s.env) s
 
 
 {-| Does what `declaredArityOf` does for a global whose id is already in hand.
@@ -2698,42 +2702,73 @@ declaredArityOfRef : Engine.GlobalRef -> Engine.S -> Int
 declaredArityOfRef ref s =
     case ref.g of
         TOpt.Global _ name ->
-            declaredArityOfNode name (Engine.ifaceNodeOfId ref.id s.env) s
+            declaredArityOfSlot name (Engine.ifaceOfId ref.id s.env) s
 
 
-{-| Returns the declared arity of the global `name` whose node is `maybeNode`,
+{-| Returns the declared arity of the global `name` of which there is `slot`,
 following one `Link` to a cycle's node.
 -}
-declaredArityOfNode : Name -> Maybe (TOpt.Node TypeIds.MVarId) -> Engine.S -> Int
-declaredArityOfNode name maybeNode s =
-    case maybeNode of
-        Just (TOpt.Link target) ->
+declaredArityOfSlot : Name -> Maybe Engine.Slot -> Engine.S -> Int
+declaredArityOfSlot name slot s =
+    case slot of
+        Just (Engine.There (TOpt.Link target)) ->
             -- A cycle member links to its group's node, where its own definition is found by `name`.
-            nodeArity name (Engine.linkedNodeOf target s.env)
+            slotArity name (Engine.slotOf target s.env)
 
-        node ->
-            nodeArity name node
+        _ ->
+            slotArity name slot
+
+
+slotArity : Name -> Maybe Engine.Slot -> Int
+slotArity sought slot =
+    case slot of
+        Just (Engine.There node) ->
+            nodeArity sought node
+
+        Just (Engine.NotDecoded shape) ->
+            shapeArity sought shape
+
+        Nothing ->
+            1
+
+
+{-| `nodeArity` for a definition whose body is not decoded. A stub gives 0 parameters to one whose body is no lambda.
+-}
+shapeArity : Name -> Stub.Shape TypeIds.MVarId -> Int
+shapeArity sought shape =
+    case shape of
+        Stub.Body definition ->
+            max 1 definition.callee.arity
+
+        Stub.Group cycle ->
+            List.filter (\member -> member.name == sought) cycle.functions
+                |> List.head
+                |> Maybe.map (\member -> max 1 member.callee.arity)
+                |> Maybe.withDefault 1
+
+        Stub.Whole node ->
+            nodeArity sought node
 
 
 {-| Returns the declared parameter count of a node, as `declaredArityOf`
 describes, with `sought` the name of the cycle member asked for.
 -}
-nodeArity : Name -> Maybe (TOpt.Node TypeIds.MVarId) -> Int
+nodeArity : Name -> TOpt.Node TypeIds.MVarId -> Int
 nodeArity sought node =
     case node of
-        Just (TOpt.Ctor _ arity _) ->
+        TOpt.Ctor _ arity _ ->
             arity
 
-        Just (TOpt.Box _) ->
+        TOpt.Box _ ->
             1
 
-        Just (TOpt.Define body _ _) ->
+        TOpt.Define body _ _ ->
             defineBodyArity body
 
-        Just (TOpt.TrackedDefine _ body _ _) ->
+        TOpt.TrackedDefine _ body _ _ ->
             defineBodyArity body
 
-        Just (TOpt.Cycle _ _ funcDefs _) ->
+        TOpt.Cycle _ _ funcDefs _ ->
             cycleDefArity sought funcDefs
 
         _ ->
@@ -2841,22 +2876,23 @@ a reference to the kernel value.
 -}
 kernelAliasOf : TOpt.Global -> Engine.S -> Maybe ( Name, Name, Name )
 kernelAliasOf g s =
-    kernelAliasOfNode (Engine.ifaceNodeOf g s.env) s
+    kernelAliasOfSlot (Engine.ifaceOf g s.env) s
 
 
-{-| Does what `kernelAliasOf` does for a global whose node is `node`.
+{-| Does what `kernelAliasOf` does for a global of which there is `slot`. One whose body is not decoded is no
+alias, as a stub has every alias whole.
 -}
-kernelAliasOfNode : Maybe (TOpt.Node TypeIds.MVarId) -> Engine.S -> Maybe ( Name, Name, Name )
-kernelAliasOfNode node s =
-    case node of
-        Just (TOpt.Define (TOpt.VarKernel _ kernelPrefix home name _) _ _) ->
+kernelAliasOfSlot : Maybe Engine.Slot -> Engine.S -> Maybe ( Name, Name, Name )
+kernelAliasOfSlot slot s =
+    case slot of
+        Just (Engine.There (TOpt.Define (TOpt.VarKernel _ kernelPrefix home name _) _ _)) ->
             Just ( kernelPrefix, home, name )
 
-        Just (TOpt.TrackedDefine _ (TOpt.VarKernel _ kernelPrefix home name _) _ _) ->
+        Just (Engine.There (TOpt.TrackedDefine _ (TOpt.VarKernel _ kernelPrefix home name _) _ _)) ->
             Just ( kernelPrefix, home, name )
 
-        Just (TOpt.Link target) ->
-            kernelAliasOfNode (Engine.linkedNodeOf target s.env) s
+        Just (Engine.There (TOpt.Link target)) ->
+            kernelAliasOfSlot (Engine.slotOf target s.env) s
 
         _ ->
             Nothing

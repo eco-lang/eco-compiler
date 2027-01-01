@@ -51,6 +51,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Kernel.Facts as KernelFacts
 import Compiler.IR.Mono as Mono exposing (MonoExpr(..))
 import Compiler.IR.Mono.Reads as Reads
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.MonoOpt.CafHoist as CafHoist
 import Compiler.MonoOpt.CsePurity as CsePurity
 import Compiler.MonoOpt.CsePurityRun as CsePurityRun
@@ -234,11 +235,11 @@ report label minCost ((Mono.MonoGraph g) as graph) =
             CsePurityRun.analyze (Reads.loadedOf graph) graph
 
         specName sid =
-            case Array.get sid g.registry.reverseMapping |> Maybe.andThen identity of
-                Just ( Mono.Global (ModuleName.Canonical _ moduleName) n, _ ) ->
+            case Registry.globalAt sid g.registry of
+                Just (Mono.Global (ModuleName.Canonical _ moduleName) n) ->
                     moduleName ++ "." ++ Name.toElmString n
 
-                Just ( Mono.Accessor f, _ ) ->
+                Just (Mono.Accessor f) ->
                     "accessor." ++ Name.toElmString f
 
                 Nothing ->

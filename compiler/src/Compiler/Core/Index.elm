@@ -3,7 +3,7 @@ module Compiler.Core.Index exposing
     , first, second, third, next
     , toMachine, toHuman
     , indexedMap, indexedZipWith, VerifiedList(..)
-    , zeroBasedEncoder, zeroBasedDecoder, zeroBasedEncoderV, zeroBasedDecoderV
+    , zeroBasedEncoder, zeroBasedDecoder, zeroBasedEncoderV, zeroBasedDecoderV, zeroBasedDirectV
     )
 
 {-| The compiler counts positions from zero and error messages count them from
@@ -48,13 +48,15 @@ encoder that wrote them.
 
 # Serialization
 
-@docs zeroBasedEncoder, zeroBasedDecoder, zeroBasedEncoderV, zeroBasedDecoderV
+@docs zeroBasedEncoder, zeroBasedDecoder, zeroBasedEncoderV, zeroBasedDecoderV, zeroBasedDirectV
 
 -}
 
 import Bytes.Decode
 import Bytes.Encode
+import Fast
 import Utils.Bytes.Decode as BD
+import Utils.Bytes.Direct
 import Utils.Bytes.Encode as BE
 
 
@@ -223,3 +225,15 @@ zeroBasedEncoderV (ZeroBased zeroBased) =
 zeroBasedDecoderV : Bytes.Decode.Decoder ZeroBased
 zeroBasedDecoderV =
     Bytes.Decode.map ZeroBased BD.uintV
+
+
+{-| A decoder for a position written by `zeroBasedEncoderV`, in the direct style of `Fast`. It reads what
+`zeroBasedDecoderV` reads.
+-}
+zeroBasedDirectV : Fast.Decoder ZeroBased
+zeroBasedDirectV bytes offset =
+    let
+        ( after, zeroBased ) =
+            Utils.Bytes.Direct.uintV bytes offset
+    in
+    ( after, ZeroBased zeroBased )

@@ -51,6 +51,7 @@ NOT_OUTPUT = {
     "names.slicesDump": "a report file (slice dump)",
     "names.unitCache": "the fragment cache itself: a unit from it is the unit code generation makes (check-unit-cache.py)",
     "names.specState": "the solver's state file: a node from it is the node the solver makes (check-state-file.py)",
+    "names.bodiesOnDemand": "whether a build decodes the function bodies of every module or of those that an edit concerns; the output is the same (check-small-edits.py --bodies)",
     "names.facts": "what is written beside the state file for a later build; nothing reads it to make output",
     "test": "taken whole by Slices.stamp to leave the two shuffle settings out of Config.hash (the output must not depend on them); any other read needs its field's own entry",
     "test.inject": "faults on purpose; the fragment cache is off with it",

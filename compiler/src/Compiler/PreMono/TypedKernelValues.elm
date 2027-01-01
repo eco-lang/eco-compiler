@@ -1,6 +1,7 @@
 module Compiler.PreMono.TypedKernelValues exposing
     ( Metrics, emptyMetrics
     , run, runWith
+    , Tables, tablesOf, runWithTables
     )
 
 {-| A kernel function that works on any type usually takes and returns the values
@@ -60,6 +61,7 @@ enclosing definition, and `Fresh.mintNewNode` gives the lambda its own ids.
 
 @docs Metrics, emptyMetrics
 @docs run, runWith
+@docs Tables, tablesOf, runWithTables
 
 -}
 
@@ -150,13 +152,29 @@ runWith :
     -> TOpt.GlobalGraph TypeIds.MVarId
     -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
 runWith perDefinition etaKernels state graph =
-    let
-        (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
-            graph
+    runWithTables (tablesOf graph) perDefinition etaKernels state graph
 
+
+{-| What the pass looks up of the whole program: what each alias names, the kernels that an alias names, by home and name, and what
+`declaredKernelTypes` returns.
+-}
+type Tables
+    = Tables
+        { aliases : Kv TOpt.Global AliasForward.Target
+        , aliasTargets : EverySet.EverySet ( Name, Name ) ( Name, Name )
+        , declared : Kv TOpt.Global (Can.Type TypeIds.MVarId)
+        }
+
+
+{-| Returns the tables of a program as the pass is given it. A graph that has every alias of the program is enough.
+-}
+tablesOf : TOpt.GlobalGraph TypeIds.MVarId -> Tables
+tablesOf ((TOpt.GlobalGraph nodes _ _ _) as graph) =
+    let
         ( aliases, _, _ ) =
             AliasForward.aliasMap graph
 
+        aliasTargets : EverySet.EverySet ( Name, Name ) ( Name, Name )
         aliasTargets =
             Kv.foldUnordered
                 (\_ target acc ->
@@ -169,26 +187,46 @@ runWith perDefinition etaKernels state graph =
                 )
                 EverySet.empty
                 aliases
+    in
+    Tables { aliases = aliases, aliasTargets = aliasTargets, declared = declaredKernelTypes nodes }
+
+
+{-| Does what `runWith` does, for a graph that is the whole program or some nodes of it, with the tables of the program.
+-}
+runWithTables :
+    Tables
+    -> Bool
+    -> Bool
+    -> AssignMVarIds.GlobalMVarState
+    -> TOpt.GlobalGraph TypeIds.MVarId
+    -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
+runWithTables (Tables tables) perDefinition etaKernels state graph =
+    let
+        (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
+            graph
 
         ( newNodes, ctx1 ) =
             Dict.mapAccumL
-                (\_ _ node c ->
+                (\_ g node c ->
                     rewriteNode
-                        (if perDefinition then
-                            { c | fresh = 0 }
+                        { c
+                            | state = AssignMVarIds.enter g c.state
+                            , fresh =
+                                if perDefinition then
+                                    0
 
-                         else
-                            c
-                        )
+                                else
+                                    c.fresh
+                        }
                         node
                 )
                 { state = state
                 , fresh = 0
                 , metrics = emptyMetrics
-                , aliases = aliases
-                , declared = declaredKernelTypes nodes
+                , aliases = tables.aliases
+                , declared = tables.declared
                 , etaKernels = etaKernels
-                , aliasTargets = aliasTargets
+                , aliasTargets = tables.aliasTargets
                 }
                 nodes
     in

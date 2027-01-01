@@ -13,6 +13,7 @@ small edit to the body of a function of each that changes what the program print
 A program passes when
   - each of the four warm outputs is, byte for byte, that of the clean build of the same source,
   - each warm build after the first says `FACTS skipped=1`, or `skipped=0 reason=too-many`,
+  - no warm build gives up the state file that the one before left (`FELL-BACK`),
   - eco-run gives the same with the warm and the clean output of the edited program, and something else with the program before the edit,
   - stock Elm on Node gives the same for the edited program.
 
@@ -41,6 +42,8 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+
+from small_edits_common import fell_back
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 SUITE = os.path.join(ROOT, "test", "elm")
@@ -201,6 +204,8 @@ class Program:
         write(os.path.join(where, f"{tag}.log"), log)
         if code != 0 or not os.path.exists(out):
             return None, f"exit code {code}: {failure(log)}"
+        if fell_back(log):
+            return None, f"it did not use the stored state file to the end: {fell_back(log)}"
         if tag != "out":
             shutil.copy(out, os.path.join(where, f"{tag}.mlir"))
         return os.path.join(where, f"{tag}.mlir"), log

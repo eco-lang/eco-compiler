@@ -45,12 +45,13 @@ import Compiler.Facts.Gather as Gather
 import Compiler.Facts.GivenRows as GivenRows
 import Compiler.Facts.Hashes as Hashes
 import Compiler.Facts.Load as Load
+import Compiler.Facts.IndexFile as IndexFile
 import Compiler.Facts.Parts as Parts exposing (Name)
 import Compiler.Facts.Predict as Predict
 import Compiler.Facts.PredictRun as PredictRun
 import Compiler.Facts.Program as Program
-import Compiler.Facts.Readers as Readers exposing (Readers)
 import Compiler.Facts.Rows as Rows
+import Compiler.Facts.UnitFile as UnitFile
 import Compiler.GenerateMlir.Backend as Backend
 import Compiler.GenerateMlir.Store as Store exposing (Store)
 import Compiler.GenerateMlir.UnitRecord as UnitRecord
@@ -58,6 +59,7 @@ import Compiler.GenerateMlir.Units as Units
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.IR.Mono.Reads as Reads
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Typed.TypeEnv as TypeEnv
@@ -65,6 +67,7 @@ import Compiler.MonoOpt.CafHoistRun as CafHoistRun
 import Compiler.MonoOpt.InlineRun as InlineRun
 import Compiler.MonoOpt.RepresentationChoice as RepresentationChoice
 import Compiler.Monomorphize.LambdaFacts as LambdaFacts
+import Compiler.Monomorphize.Solver.SpecState as SpecState
 import Compiler.Pipeline.Steps as Steps
 import Data.BitSet as BitSet exposing (BitSet)
 import Dict exposing (Dict)
@@ -79,14 +82,18 @@ import Time
 
 {-| What all rounds start from.
 
-  - `graph` is the graph of the monomorphizer, and `given` the number of its specializations.
+  - `graph` is the graph of the monomorphizer, and `given` the number of its specializations. `left` are the nodes that the monomorphizer left in the
+    state file (`SpecState.Left`): the graph gets the node of such a specialization when a round has it among its `Sets.loaded` (`withNodes`).
   - The specializations that a later step of the last build made have the numbers from `given` up to `from`. `kept` has them by symbol, and `entries`,
     `symbols` and `homes` what its registry said of each.
   - `labels` has the label of the part of each specialization in the last build, by its number here, and an empty text for one that the last build has no
     row of. `live` are those that its final program had.
   - `numbers`, `tables` and `next` are the rows of the last build as far as they were read, and `old` those of its parts by label whose files were read.
-    Both grow from round to round (`reading`). `rows` has the row of each part in the index, by label, and `ids` the number here of each name of the index.
-  - `holders` has for each member of a lambda set the specializations whose rows say something of it, `byGlobal` the specializations of each global
+    Both grow from round to round (`reading`). `rows` has the row of each part in the index, by label, and `ids` the number here of each function of the index, or -1.
+    `listing` finds what the columns of the index say of a specialization, and `fixed` has all that the index says of each as the steps read it. `open` has
+    the members of lambda sets that a specialization holds with a key that does not say all, as its row has it.
+  - `holds` has the specializations whose rows of closures say something of members of lambda sets, with these, and `holders` for each member the
+    specializations whose rows say something of it, `byGlobal` the specializations of each global
     (`Reads.globalKey`), and `wanted` the specializations of other parts whose rows a step asked for.
   - `users` has for a specialization that a later step made those that name it in the last build.
 
@@ -96,6 +103,7 @@ type alias Start =
     , store : Store
     , typeEnv : TypeEnv.GlobalTypeEnv
     , graph : Mono.MonoGraph
+    , left : SpecState.Left
     , files : Assemble.StateFiles
     , prior : Predict.Prior
     , unnamed : List ( String, Mono.Global )
@@ -109,11 +117,16 @@ type alias Start =
     , homes : Dict Mono.SpecId ModuleName.Canonical
     , numbers : Load.Numbers
     , tables : Load.Tables
+    , fixed : Load.Fixed
     , next : Load.Next
     , users : Dict Mono.SpecId (List Mono.SpecId)
-    , old : Dict String Parts.Part
+    , listing : Load.Listing
+    , old : Dict String UnitFile.File
+    , whole : Dict String Parts.Part
     , rows : Dict String Parts.PartRow
-    , ids : Array (Maybe Mono.SpecId)
+    , ids : Array Int
+    , holds : List ( Mono.SpecId, List Int )
+    , open : List ( Mono.SpecId, List Int )
     , holders : Dict Int (List Mono.SpecId)
     , byGlobal : Dict ( String, String ) (List Mono.SpecId)
     , wanted : Set Mono.SpecId
@@ -156,27 +169,34 @@ type alias Place =
 {-| Reads the index of the last build for the graph that the monomorphizer returned. The result is `Err` with a reason when the facts are of no use. No
 file of a part is read yet.
 -}
-start : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Store -> Place -> Assemble.StateFiles -> PredictRun.Before -> Mono.MonoGraph -> Task Never (Result String Start)
-start config typeEnv store place files before graph =
+start : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Store -> Place -> Assemble.StateFiles -> PredictRun.Before -> SpecState.Left -> Mono.MonoGraph -> Task Never (Result String Start)
+start config typeEnv store place files before left graph =
     case before.prior of
         Err reason ->
             Task.succeed (Err reason)
 
         Ok prior ->
-            timed "reading the rows of the index" (\() -> startWith config typeEnv store place files prior before.unnamed graph) []
-                |> Task.map (\( begun, times ) -> Ok { begun | times = times ++ [ ( "comparing the state files", before.compareMs ), ( "reading the index and the readers", before.readMs ) ] })
+            timed "reading the rows of the index" (\() -> Maybe.map (startWith config typeEnv store place files prior before.unnamed left graph) (Load.beside graph prior.program)) []
+                |> Task.map
+                    (\( found, times ) ->
+                        case found of
+                            Just (Err reason) ->
+                                Err reason
+
+                            Just (Ok begun) ->
+                                Ok { begun | times = times ++ [ ( "comparing the state files", before.compareMs ), ( "reading the index", before.readMs ) ] }
+
+                            Nothing ->
+                                Err "damaged-index"
+                    )
 
 
-{-| Makes the start from the index: gives every row of it the SpecIds of this build, and numbers the specializations that a later
-step of the last build made after those of the monomorphizer.
+{-| Makes the start from what was read of the index (`Load.beside`), whose specializations have the SpecIds of this build, with those that a later step of
+the last build made after those of the monomorphizer. It is `Err` when the index names a member of a lambda set that is not filed (`Load.Member`).
 -}
-startWith : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Store -> Place -> Assemble.StateFiles -> Predict.Prior -> List ( String, Mono.Global ) -> Mono.MonoGraph -> Start
-startWith config typeEnv store place files prior unnamed ((Mono.MonoGraph g) as graph) =
+startWith : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Store -> Place -> Assemble.StateFiles -> Predict.Prior -> List ( String, Mono.Global ) -> SpecState.Left -> Mono.MonoGraph -> Load.Beside -> Result String Start
+startWith config typeEnv store place files prior unnamed left ((Mono.MonoGraph g) as graph) first =
     let
-        first : Load.Beside
-        first =
-            Load.beside graph (List.map2 Tuple.pair prior.index.parts prior.segments)
-
         ( numbers, tables, next ) =
             ( first.numbers, first.tables, first.next )
 
@@ -186,20 +206,49 @@ startWith config typeEnv store place files prior unnamed ((Mono.MonoGraph g) as 
 
         labels : Array String
         labels =
-            Array.initialize from (\specId -> Maybe.withDefault "" (Maybe.map Tuple.first (Dict.get specId first.rows)))
+            Array.initialize from (Load.labelAt first.listing)
 
         live : BitSet
         live =
-            Dict.foldl
-                (\specId ( _, row ) acc ->
-                    if row.live then
+            List.foldl
+                (\specId acc ->
+                    if Load.isLive first.listing specId then
                         BitSet.insertGrowing specId acc
 
                     else
                         acc
                 )
                 (BitSet.fromSize from)
-                first.rows
+                everyId
+
+        everyId : List Mono.SpecId
+        everyId =
+            List.range 0 (from - 1)
+
+        heldBy : Result String (List ( Mono.SpecId, List Int ))
+        heldBy =
+            List.foldr
+                (\specId ->
+                    Result.andThen
+                        (\acc ->
+                            case Load.holdsOf numbers first.listing specId of
+                                Ok [] ->
+                                    Ok acc
+
+                                Ok members ->
+                                    Ok (( specId, members ) :: acc)
+
+                                Err reason ->
+                                    Err reason
+                        )
+                )
+                (if Load.waits tables then
+                    Err Load.notFiled
+
+                 else
+                    Ok []
+                )
+                everyId
 
         -- A constant that was moved out has a name with a number that runs through the program. Here it is the number of the specialization, so that no
         -- two have one name.
@@ -219,8 +268,8 @@ startWith config typeEnv store place files prior unnamed ((Mono.MonoGraph g) as 
         users : Dict Mono.SpecId (List Mono.SpecId)
         users =
             let
-                add : Mono.SpecId -> List Mono.SpecId -> Dict Mono.SpecId (List Mono.SpecId) -> Dict Mono.SpecId (List Mono.SpecId)
-                add user named acc =
+                add : Mono.SpecId -> Dict Mono.SpecId (List Mono.SpecId) -> Dict Mono.SpecId (List Mono.SpecId)
+                add user acc =
                     List.foldl
                         (\specId found ->
                             if specId >= first.given && specId /= user then
@@ -230,56 +279,77 @@ startWith config typeEnv store place files prior unnamed ((Mono.MonoGraph g) as 
                                 found
                         )
                         acc
-                        named
+                        (Load.keptBy first.listing user)
             in
-            Dict.foldl add (Dict.foldl add Dict.empty tables.refs) tables.needs
+            List.foldl add Dict.empty everyId
     in
-    { config = config
-    , store = store
-    , typeEnv = typeEnv
-    , graph = graph
-    , files = files
-    , prior = prior
-    , unnamed = unnamed
-    , given = first.given
-    , from = from
-    , labels = labels
-    , live = live
-    , kept = Dict.fromList (List.map (\( specId, row ) -> ( row.symbol, specId )) first.made)
-    , entries = Array.fromList (List.map entryOf first.made)
-    , symbols = Array.fromList (List.map (Tuple.second >> .symbol) first.made)
-    , homes = Dict.fromList (List.filterMap (\( specId, row ) -> Maybe.map (Tuple.pair specId) row.unit) first.made)
-    , numbers = numbers
-    , tables = tables
-    , next = next
-    , users = users
-    , old = Dict.empty
-    , rows = Dict.fromList (List.map (\row -> ( row.label, row )) prior.index.parts)
-    , ids = Array.map (\name -> Dict.get name numbers.specs) prior.program.names
-    , holders =
-        Dict.foldl
-            (\specId members acc -> List.foldl (\member -> Dict.update member (\known -> Just (specId :: Maybe.withDefault [] known))) acc members)
-            Dict.empty
-            tables.holds
-    , byGlobal =
-        Array.foldl
-            (\entry ( specId, acc ) ->
-                ( specId + 1
-                , case entry of
-                    Just ( global, _ ) ->
-                        Dict.update (Reads.globalKey global) (\known -> Just (specId :: Maybe.withDefault [] known)) acc
+    Result.map
+        (\holds ->
+            { config = config
+            , store = store
+            , typeEnv = typeEnv
+            , graph = graph
+            , left = left
+            , files = files
+            , prior = prior
+            , unnamed = unnamed
+            , given = first.given
+            , from = from
+            , labels = labels
+            , live = live
+            , kept = Dict.fromList (List.map (\( specId, row ) -> ( row.symbol, specId )) first.made)
+            , entries = Array.fromList (List.map entryOf first.made)
+            , symbols = Array.fromList (List.map (Tuple.second >> .symbol) first.made)
+            , homes = Dict.fromList (List.filterMap (\( specId, row ) -> Maybe.map (Tuple.pair specId) row.unit) first.made)
+            , numbers = numbers
+            , tables = tables
+            , fixed = Load.fixedOf from (Load.linksBeside first.listing) tables
+            , next = next
+            , users = users
+            , listing = first.listing
+            , old = Dict.empty
+            , whole = Dict.empty
+            , rows = Dict.fromList (List.map (\row -> ( row.label, row )) prior.index.parts)
+            , ids = first.specIds
+            , holds = holds
+            , open =
+                Dict.foldl
+                    (\specId row acc ->
+                        case List.filter (\lambda -> not lambda.complete) row.lambdas of
+                            [] ->
+                                acc
 
-                    Nothing ->
-                        acc
-                )
-            )
-            ( 0, Dict.empty )
-            g.registry.reverseMapping
-            |> Tuple.second
-    , wanted = Set.empty
-    , place = place
-    , times = []
-    }
+                            lambdas ->
+                                ( specId, List.map .member lambdas ) :: acc
+                    )
+                    []
+                    tables.graph
+            , holders =
+                List.foldl
+                    (\( specId, members ) acc -> List.foldl (\member -> Dict.update member (\known -> Just (specId :: Maybe.withDefault [] known))) acc members)
+                    Dict.empty
+                    holds
+            , byGlobal =
+                Array.foldl
+                    (\entry ( specId, acc ) ->
+                        ( specId + 1
+                        , case entry of
+                            Just global ->
+                                Dict.update (Reads.globalKey global) (\known -> Just (specId :: Maybe.withDefault [] known)) acc
+
+                            Nothing ->
+                                acc
+                        )
+                    )
+                    ( 0, Dict.empty )
+                    (Registry.globals g.registry)
+                    |> Tuple.second
+            , wanted = Set.empty
+            , place = place
+            , times = []
+            }
+        )
+        heldBy
 
 
 
@@ -422,8 +492,8 @@ setsOf begun joined asked =
     , live = others isLive
     , final = others (\specId -> isRead specId && isLive specId)
     , incomplete =
-        Dict.foldl
-            (\specId members acc ->
+        List.foldl
+            (\( specId, members ) acc ->
                 if specId >= begun.from || BitSet.member specId own || BitSet.member specId read then
                     acc
 
@@ -431,7 +501,7 @@ setsOf begun joined asked =
                     List.foldl Set.insert acc members
             )
             Set.empty
-            begun.tables.holds
+            begun.holds
     , owned = BitSet.count own
     , ring = Set.size ring
     , nodes =
@@ -441,7 +511,7 @@ setsOf begun joined asked =
         in
         List.foldl
             (\specId count ->
-                if BitSet.member specId loaded && (Array.get specId g.nodes |> Maybe.andThen identity) /= Nothing then
+                if BitSet.member specId loaded && ((Array.get specId g.nodes |> Maybe.andThen identity) /= Nothing || SpecState.isLeft begun.left specId) then
                     count + 1
 
                 else
@@ -450,6 +520,84 @@ setsOf begun joined asked =
             0
             ids
     }
+
+
+{-| What a round starts its steps with: the specializations of other parts whose nodes it loads, its sets, the rows as its first step reads them, and
+the milliseconds that finding this took, as a step.
+-}
+type alias Opening =
+    { asked : Set Mono.SpecId
+    , sets : Sets
+    , given : Load.Given
+    , times : List ( String, Int )
+    }
+
+
+{-| Returns what a round with these parts starts with, given the specializations of other parts whose nodes a step of an earlier round asked for.
+
+The step "inline: homes" ends a round when the first holder of a lambda is not loaded (`LambdaHomeRun.settle`), and the next round then does everything
+before that step again. So the holders are found here, before the first step: the homes step runs once on the nodes as they are before the
+representations are chosen, only for what it misses, and the nodes that it misses are loaded too. A holder that is loaded can hold a lambda whose first
+holder is yet another, so this is done at most `tries` times. What the step misses after the representations are chosen and this run did not find ends
+the round as before, and a node that is loaded here without need changes nothing: of a specialization that is not the round's own the rows count.
+
+The start is returned with the nodes of the round in its graph (`withNodes`). The result is an `Err` with the reason when one of these cannot be read.
+
+-}
+opening : Int -> Start -> Set String -> Set Mono.SpecId -> Result String ( Start, Opening )
+opening tries begun0 joined asked =
+    let
+        sets : Sets
+        sets =
+            setsOf begun0 joined asked
+
+        from : Start -> Result String ( Start, Opening )
+        from begun =
+            let
+                given : Load.Given
+                given =
+                    givenOf begun sets
+
+                holders : List Mono.SpecId
+                holders =
+                    if tries > 0 then
+                        (Steps.prepareInline (Just given.rows) (LambdaFacts.markCompleteWith (incompleteOf begun sets) (graphOf (firstLambda begun) begun sets))).graph
+                            |> Reads.missedOf
+                            |> List.foldl (toLoad begun sets) nothingToLoad
+                            |> .nodes
+
+                    else
+                        []
+
+                grown : Set Mono.SpecId
+                grown =
+                    List.foldl Set.insert asked holders
+            in
+            if Set.size grown == Set.size asked then
+                Ok ( begun, { asked = asked, sets = sets, given = given, times = [] } )
+
+            else
+                opening (tries - 1) begun joined grown
+    in
+    withNodes sets begun0 |> Result.andThen from
+
+
+{-| Returns the start with the nodes of a round in its graph: those of `sets.loaded` that the monomorphizer left in the state file are read
+(`SpecState.readInto`). A node that was read stays in the graph for the rounds after. When a node cannot be read the result is `damaged`.
+-}
+withNodes : Sets -> Start -> Result String Start
+withNodes sets begun =
+    SpecState.readInto (List.filter (\specId -> BitSet.member specId sets.loaded) (List.range 0 (begun.given - 1))) ( begun.left, begun.graph )
+        |> Result.map (\( left, graph ) -> { begun | left = left, graph = graph })
+        |> Result.mapError (\_ -> damaged)
+
+
+{-| The reason why a run gives up when a node that the monomorphizer left in the state file cannot be read. The build that then makes everything reads
+all of these nodes, comes upon the same one, and monomorphizes again without the file (`Builder.Generate`).
+-}
+damaged : String
+damaged =
+    "damaged-state-file"
 
 
 {-| Returns the rows of the last build as the steps of a round read them.
@@ -469,7 +617,7 @@ givenOf begun sets =
             , named = begun.kept
             }
         )
-        begun.from
+        begun.fixed
         begun.tables
 
 
@@ -542,18 +690,11 @@ graphOf floor begun sets =
         }
 
 
-{-| How many numbers a round leaves free for the closures of rows that are read while its steps run.
--}
-lambdaRoom : Int
-lambdaRoom =
-    1048576
-
-
 {-| Returns the first number that a step of a round gives a new lambda, for a round that starts with what `begun` has read.
 
 A closure that a row names gets a number when the row is read, the next free one (`Load.Numbers`). A step that makes a lambda numbers it from the graph's
 `nextLambdaIndex` on. Rows are also read while the steps of a round run (`readingMore`), when the graph of the round is made already. So the graph starts
-its numbers `lambdaRoom` above the free ones, and the closures that are read in the round get the numbers in between (`hasRoom`). Without the room a closure
+its numbers `test.closureRoom` above the free ones, and the closures that are read in the round get the numbers in between (`hasRoom`). Without the room a closure
 that was read late got the number of a lambda that the inliner had made, and the row of the inliner named a closure of another function for it.
 
 -}
@@ -563,7 +704,7 @@ firstLambda begun =
         (Mono.MonoGraph g) =
             begun.graph
     in
-    max g.nextLambdaIndex (max begun.numbers.nextClosure begun.next.closure) + lambdaRoom
+    max g.nextLambdaIndex (max begun.numbers.nextClosure begun.next.closure) + begun.config.test.closureRoom
 
 
 {-| Whether the closures that were read so far have numbers below those that the steps of the round give out.
@@ -647,40 +788,32 @@ factsOf begun sets given =
 -}
 incompleteOf : Start -> Sets -> Set Int
 incompleteOf begun sets =
-    Dict.foldl
-        (\specId row acc ->
+    List.foldl
+        (\( specId, members ) acc ->
             if BitSet.member specId sets.own then
                 acc
 
             else
-                List.foldl
-                    (\lambda found ->
-                        if lambda.complete then
-                            found
-
-                        else
-                            Set.insert lambda.member found
-                    )
-                    acc
-                    row.lambdas
+                List.foldl Set.insert acc members
         )
         Set.empty
-        begun.tables.graph
+        begun.open
 
 
 
 -- ====== A ROUND ======
 
 
-{-| A part that a round made: its label, the hash of its file, and the file, which has the key of its unit. `asks` is
-what it asks for as the file of the readers says it, `names` are the names of its specializations in the order of the index, `saw` is what it was told of
+{-| A part that a round made: its label, the hash of its file, the bytes of the file, and what they say, with the key of its unit. `asks` is
+what it asks for in terms that are the same in every build (`Assemble.asksOf`), `names` are the names of its specializations in the order of the index, `saw` is what it was told of
 each specialization of another part that it asked for, and `answers` what it was told of types, layouts and members.
 -}
 type alias Made =
     { label : String
     , file : String
+    , bytes : Bytes
     , part : Parts.Part
-    , asks : Readers.Asks
+    , asks : IndexFile.Asks
     , names : List Name
     , saw : List Assemble.Saw
     , answers : Assemble.Answers
@@ -690,12 +823,9 @@ type alias Made =
 {-| What came of a round. `missed` is what the steps asked for that was not loaded, and then there are no parts. `joins` are the parts that join after it,
 each with the reason, and `asked` the specializations whose nodes the next round loads. `read` counts the files of parts and the specializations of other
 parts whose rows were read up to this round. `times` are the milliseconds of each step, the last first.
-`readers` makes the file of the readers with the tables of the round, given the names of all specializations of the program and what each part asks for, both
-in the order of the index (`Assemble.readersFrom`). Only the newest round keeps it.
 -}
 type alias Round =
     { number : Int
-    , readers : Maybe (List Name -> List Readers.Asks -> Readers)
     , joined : List String
     , owned : Int
     , ring : Int
@@ -732,12 +862,14 @@ type Stopped
     | Failed String
 
 
-{-| Where the steps of a round are: what was read so far, the specializations and the rows as the next step sees them, and what the last step made.
+{-| Where the steps of a round are: what was read so far, the specializations and the rows as the next step sees them, and what the last step made. `erase` is
+what the choice of the representations did with the types that the graph has (`Steps.representationBeside`), and does nothing before that step.
 -}
 type alias Stage a =
     { begun : Start
     , sets : Sets
     , given : Load.Given
+    , erase : Mono.MonoType -> Mono.MonoType
     , value : a
     , times : List ( String, Int )
     }
@@ -745,45 +877,116 @@ type alias Stage a =
 
 {-| Runs one step of a round under a name. The step returns what it made and what it missed. When all that it missed are rows of other parts that were not
 read, they are read and the step runs once more, at most `tries` times: what the steps before it made does not depend on rows that none of them asked for.
-Anything else that is missed stops the round at this step.
+So it is with types that are not filed, if there is a `file` that puts them into what the step works on. Anything else that is missed stops the round at this
+step.
 -}
-stepOf : Int -> Set String -> Set Mono.SpecId -> Int -> String -> (Stage a -> ( b, List Reads.Asked )) -> Stage a -> Task Never (Result Stopped (Stage b))
-stepOf floor joined asked tries label step stage =
+stepOf : Int -> Set String -> Set Mono.SpecId -> Int -> Maybe (List Mono.SpecId -> Stage a -> Result String (Stage a)) -> String -> (Stage a -> ( b, List Reads.Asked )) -> Stage a -> Task Never (Result Stopped (Stage b))
+stepOf floor joined asked tries file label step stage =
     timed label (\() -> step stage) stage.times
         |> Task.andThen
             (\( ( value, missed ), times ) ->
                 if List.isEmpty missed then
-                    Task.succeed (Ok { begun = stage.begun, sets = stage.sets, given = stage.given, value = value, times = times })
+                    Task.succeed (Ok { begun = stage.begun, sets = stage.sets, given = stage.given, erase = stage.erase, value = value, times = times })
 
                 else
                     let
                         found : Loads
                         found =
-                            List.foldl (toLoad stage.begun stage.sets) { joins = [], nodes = [], rows = [] } missed
+                            List.foldl (toLoad stage.begun stage.sets) nothingToLoad missed
+
+                        -- The stage with the types that were missed, or `Nothing` when these end the round.
+                        filed : Maybe (Result String (Stage a))
+                        filed =
+                            if List.isEmpty found.types then
+                                Just (Ok { stage | times = times })
+
+                            else
+                                Maybe.map (\f -> f found.types { stage | times = times }) file
+
+                        again : Stage a -> Task Never (Result Stopped (Stage b))
+                        again =
+                            stepOf floor joined asked (tries - 1) file label step
                     in
-                    if tries > 0 && not (List.isEmpty found.rows) && List.isEmpty found.nodes then
-                        readingMore joined asked found.rows { stage | times = times }
-                            |> Task.andThen
-                                (\read ->
-                                    case read of
-                                        Err reason ->
-                                            Task.succeed (Err (Failed reason))
+                    if tries > 0 && List.isEmpty found.nodes && not (List.isEmpty found.rows && List.isEmpty found.types) then
+                        case filed of
+                            Just (Ok typed) ->
+                                if List.isEmpty found.rows then
+                                    again typed
 
-                                        Ok after ->
-                                            if hasRoom floor after.begun then
-                                                stepOf floor joined asked (tries - 1) label step after
+                                else
+                                    readingMore joined asked found.rows typed
+                                        |> Task.andThen
+                                            (\read ->
+                                                case read of
+                                                    Err reason ->
+                                                        Task.succeed (Err (Failed reason))
 
-                                            else
-                                                -- The next round has a graph that numbers its lambdas above these closures.
-                                                Task.succeed (Err (Missed stage.begun stage.sets missed times))
-                                )
+                                                    Ok after ->
+                                                        if hasRoom floor after.begun then
+                                                            again after
+
+                                                        else
+                                                            -- The next round has a graph that numbers its lambdas above these closures.
+                                                            Task.succeed (Err (Missed stage.begun stage.sets missed times))
+                                            )
+
+                            Just (Err reason) ->
+                                Task.succeed (Err (Failed reason))
+
+                            Nothing ->
+                                Task.succeed (Err (Missed stage.begun stage.sets missed times))
 
                     else
                         Task.succeed (Err (Missed stage.begun stage.sets missed times))
             )
 
 
-{-| Reads the rows of some specializations of other parts in the middle of a round, and returns the round as its steps see it then.
+{-| Returns a stage whose step can fail as one that did not, or stops the round with the reason why it failed.
+-}
+orFailed : Stage (Result String a) -> Result Stopped (Stage a)
+orFailed stage =
+    case stage.value of
+        Ok value ->
+            Ok { begun = stage.begun, sets = stage.sets, given = stage.given, erase = stage.erase, value = value, times = stage.times }
+
+        Err reason ->
+            Err (Failed reason)
+
+
+{-| Files the types of some specializations in the middle of a round (`SpecState.fileInto`): in the graph of the monomorphizer, for the rounds after, and in the
+graph that the round's nodes are in by now. The first has the types as the monomorphizer gave them. In the second the wrappers were erased when the round chose
+the representations, so a type that comes later is erased in the same way (`Stage.erase`). Without that a call through a lambda set finds no specialization with
+the type of its callee and is not made a direct one, and the output is another than that of a clean build, with no error. No step after that choice changes the
+type of a specialization that the round does not make itself.
+-}
+filing : List Mono.SpecId -> Stage { a | kept : Mono.MonoGraph } -> Result String (Stage { a | kept : Mono.MonoGraph })
+filing wanted stage =
+    SpecState.fileInto wanted ( stage.begun.left, stage.begun.graph )
+        |> Result.map
+            (\( left, ((Mono.MonoGraph whole) as graph) ) ->
+                let
+                    begun : Start
+                    begun =
+                        stage.begun
+
+                    value : { a | kept : Mono.MonoGraph }
+                    value =
+                        stage.value
+
+                    (Mono.MonoGraph kept) =
+                        value.kept
+                in
+                { stage
+                    | begun = { begun | left = left, graph = graph }
+                    , value = { value | kept = Mono.MonoGraph { kept | registry = Registry.withTypesOf stage.erase whole.registry wanted kept.registry } }
+                }
+            )
+        |> Result.mapError (\_ -> damaged)
+
+
+{-| Reads the rows of some specializations of other parts in the middle of a round, and returns the round as its steps see it then. Every step that misses
+rows gets them here, also code generation, as every type that is missed is filed by `filing`: whatever the round has done to what it read before has to be
+done to what comes later too, and there is one place for that.
 -}
 readingMore : Set String -> Set Mono.SpecId -> List Mono.SpecId -> Stage a -> Task Never (Result String (Stage a))
 readingMore joined asked rows stage =
@@ -808,11 +1011,15 @@ readingMore joined asked rows stage =
             )
 
 
-{-| Runs the steps before code generation, given the parts that have joined and the others whose nodes a step asked for.
+{-| Runs the steps before code generation, given the parts that have joined and what the round starts with (`opening`).
 -}
-passes : Start -> Set String -> Set Mono.SpecId -> Task Never (Result Stopped Passed)
-passes begun0 joined asked =
+passes : Start -> Set String -> Opening -> Task Never (Result Stopped Passed)
+passes begun0 joined opened =
     let
+        asked : Set Mono.SpecId
+        asked =
+            opened.asked
+
         config : Config.EcoConfig
         config =
             begun0.config
@@ -820,23 +1027,30 @@ passes begun0 joined asked =
         (Mono.MonoGraph mono) =
             begun0.graph
 
-        nodeOf : Mono.SpecId -> Maybe Mono.MonoNode
-        nodeOf specId =
-            Array.get specId mono.nodes |> Maybe.andThen identity
+        -- Under two of the checks that leave a third of all types out, every type that is missed ends its round. Few do otherwise, and no test would come
+        -- upon them.
+        typesEndRounds : Bool
+        typesEndRounds =
+            List.member (SpecState.hiddenThird config.test) [ 1, 2 ]
 
-        sets0 : Sets
-        sets0 =
-            setsOf begun0 joined asked
+        -- The node of any specialization of the program, also of one that the round has not loaded.
+        nodeOf : Mono.SpecId -> Result String (Maybe Mono.MonoNode)
+        nodeOf specId =
+            SpecState.nodeIn begun0.left begun0.graph specId
 
         floor : Int
         floor =
             firstLambda begun0
 
         step : String -> (Stage a -> ( b, List Reads.Asked )) -> Result Stopped (Stage a) -> Task Never (Result Stopped (Stage b))
-        step label work before =
+        step =
+            stepFiling Nothing
+
+        stepFiling : Maybe (List Mono.SpecId -> Stage a -> Result String (Stage a)) -> String -> (Stage a -> ( b, List Reads.Asked )) -> Result Stopped (Stage a) -> Task Never (Result Stopped (Stage b))
+        stepFiling file label work before =
             case before of
                 Ok stage ->
-                    stepOf floor joined asked 4 label work stage
+                    stepOf floor joined asked 4 file label work stage
 
                 Err stopped ->
                     Task.succeed (Err stopped)
@@ -849,6 +1063,7 @@ passes begun0 joined asked =
         joined
         asked
         4
+        Nothing
         "rows: source"
         (\stage ->
             let
@@ -873,7 +1088,7 @@ passes begun0 joined asked =
             , List.map (Reads.OfSpec "source") unknownSources
             )
         )
-        { begun = begun0, sets = sets0, given = givenOf begun0 sets0, value = (), times = [] }
+        { begun = begun0, sets = opened.sets, given = opened.given, erase = identity, value = (), times = opened.times }
         |> Task.andThen
             (\before ->
                 case before of
@@ -883,7 +1098,9 @@ passes begun0 joined asked =
                     Ok first ->
                         timed "representation"
                             (\() ->
-                                Steps.representationWith (Just { nodes = first.value.facts, homeTypes = mono.lambdaFacts.homeTypes, incomplete = first.value.incomplete })
+                                -- The meets between two specializations of other parts are left to `otherForms`.
+                                Steps.representationBeside (isOwnIn first.begun first.sets)
+                                    { nodes = first.value.facts, homeTypes = mono.lambdaFacts.homeTypes, incomplete = first.value.incomplete }
                                     config
                                     first.begun.typeEnv
                                     first.value.graph
@@ -896,8 +1113,8 @@ passes begun0 joined asked =
                                             -- One word for the reason, as for every other (CGEN_133), and what the step said after it.
                                             Err (Failed ("representation-failed what=" ++ String.join "-" (String.words (String.left 200 message))))
 
-                                        Ok ( chosen, _ ) ->
-                                            Ok { begun = first.begun, sets = first.sets, given = first.given, value = { chosen = chosen, gathered = first.value.gathered }, times = times }
+                                        Ok chosen ->
+                                            Ok { begun = first.begun, sets = first.sets, given = first.given, erase = chosen.erase, value = { chosen = chosen.graph, gathered = first.value.gathered }, times = times }
                                 )
             )
         -- The homes of the lambdas. A holder that is missed here is a node to load, so the round ends at this step.
@@ -932,7 +1149,8 @@ passes begun0 joined asked =
                         (Mono.MonoGraph before) =
                             stage.value.input
 
-                        ( unknown, gathered ) =
+                        withCopies : Result String ( List Mono.SpecId, Gather.Gathered )
+                        withCopies =
                             Gather.inlined (Steps.inlineConfigOf config)
                                 { before = stage.value.input
                                 , given = stage.begun.given
@@ -953,11 +1171,17 @@ passes begun0 joined asked =
                                     , isOwn = isOwnIn stage.begun stage.sets
                                     }
                     in
-                    ( { input = stage.value.input, inlined = stage.value.inlined, copies = stage.value.copies, gathered = stage.value.gathered, made = gathered }
-                    , List.map (Reads.OfSpec "copies") unknown
-                    )
+                    case withCopies of
+                        Ok ( unknown, gathered ) ->
+                            ( Ok { input = stage.value.input, inlined = stage.value.inlined, copies = stage.value.copies, gathered = stage.value.gathered, made = gathered }
+                            , List.map (Reads.OfSpec "copies") unknown
+                            )
+
+                        Err _ ->
+                            ( Err damaged, [] )
                 )
             )
+        |> Task.map (Result.andThen orFailed)
         |> Task.andThen
             (step "prune"
                 (\stage ->
@@ -969,7 +1193,14 @@ passes begun0 joined asked =
                 )
             )
         |> Task.andThen
-            (step "global optimization"
+            (stepFiling
+                (if typesEndRounds then
+                    Nothing
+
+                 else
+                    Just filing
+                )
+                "global optimization"
                 (\stage ->
                     let
                         ( optimized, goStats, stages ) =
@@ -1033,7 +1264,7 @@ pruned begun sets given inlined =
             Array.initialize begun.from
                 (\specId ->
                     if BitSet.member specId sets.live then
-                        Just (Maybe.withDefault [] (Dict.get specId begun.tables.refs) ++ Maybe.withDefault [] (Dict.get specId begun.tables.needs))
+                        Just (Load.keptBy begun.listing specId)
 
                     else
                         Nothing
@@ -1045,9 +1276,6 @@ pruned begun sets given inlined =
         (Mono.MonoGraph before) =
             inlined
 
-        present : Mono.SpecId -> Array (Maybe a) -> Bool
-        present specId entries =
-            (Array.get specId entries |> Maybe.andThen identity) /= Nothing
     in
     ( after
     , List.filterMap
@@ -1055,7 +1283,7 @@ pruned begun sets given inlined =
             if BitSet.member specId sets.own || BitSet.member specId sets.live then
                 Nothing
 
-            else if present specId kept.registry.reverseMapping && present specId before.registry.reverseMapping then
+            else if Registry.has specId kept.registry && Registry.has specId before.registry then
                 Just (Reads.OfSpec "final program" specId)
 
             else
@@ -1112,12 +1340,11 @@ dangling begun sets (Mono.MonoGraph g) =
 
 
 {-| What a round has after code generation. `output` makes the whole output (`Backend.besideUnits`), and `merged` the index of the whole program with the
-parts of the round in it, given the hash that names the file of the readers (`Assemble.indexMerged`). `missed` is what code generation asked for and did not get, with the specializations of other parts that a part
+parts of the round in it (`Assemble.indexMerged`). `missed` is what code generation asked for and did not get, with the specializations of other parts that a part
 of the round asks for and whose rows were not read: the hashes of what they offer are in these rows. With any of these the parts are not to be used.
 -}
 type alias Generated =
     { parts : List Made
-    , readers : List Name -> List Readers.Asks -> Readers
     , index : Parts.Index
     , segments : Dict String Parts.Segment
     , whole : Assemble.Whole
@@ -1125,7 +1352,7 @@ type alias Generated =
     , missed : List Reads.Asked
     , times : List ( String, Int )
     , output : Backend.WholeAsk -> Task Never Backend.WholeMade
-    , merged : String -> Result String Parts.Index
+    , merged : () -> Result String Parts.Index
     }
 
 
@@ -1146,7 +1373,7 @@ generate begun passed =
         present =
             Array.initialize (Array.length final.nodes)
                 (\specId ->
-                    if BitSet.member specId passed.sets.live && (Array.get specId final.registry.reverseMapping |> Maybe.andThen identity) /= Nothing then
+                    if BitSet.member specId passed.sets.live && Registry.has specId final.registry then
                         Just ()
 
                     else
@@ -1167,7 +1394,7 @@ generate begun passed =
                             |> Maybe.map (\refs -> Maybe.withDefault [] (Array.get specId passed.gathered.called) ++ refs)
 
                     else if BitSet.member specId passed.sets.live then
-                        Just (Maybe.withDefault [] (Dict.get specId begun.tables.edges))
+                        Just (Maybe.withDefault [] ((Load.linksBeside begun.listing).edges specId))
 
                     else
                         Nothing
@@ -1263,16 +1490,25 @@ assembled begun sets output env =
                         let
                             ( part, asked ) =
                                 Assemble.partOf env unit
+
+                            asks : IndexFile.Asks
+                            asks =
+                                Assemble.asksOf env asked
+
+                            bytes : Bytes
+                            bytes =
+                                UnitFile.encode part
                         in
                         Just
                             ( unit
                             , ( { label = label
-                                , file = Rows.hashOf (Parts.encodePart part)
+                                , file = Rows.hashOf bytes
+                                , bytes = bytes
                                 , part = part
-                                , asks = Assemble.asksOf env asked
+                                , asks = asks
                                 , names = Maybe.withDefault [] (Dict.get label names)
                                 , saw = Assemble.sawOf env asked
-                                , answers = Assemble.answersOf env (Assemble.asksOf env asked)
+                                , answers = Assemble.answersOf env asks
                                 }
                               , List.filter (\specId -> not (isOwn specId) && not (Dict.member specId begun.tables.offers)) (asked.early ++ asked.late)
                               )
@@ -1284,12 +1520,33 @@ assembled begun sets output env =
         names =
             Dict.fromList (List.map (Tuple.mapFirst Units.unitLabel) (Assemble.namesOf env))
 
+        ours : Set Name
+        ours =
+            List.foldl (\( _, ( part, _ ) ) acc -> List.foldl Set.insert acc part.names) Set.empty made
+
+        -- Whether the index after the round has a row of the specialization: one of a part of the round, or one of a part that did not join.
+        inIndex : Name -> Bool
+        inIndex name =
+            Set.member name ours
+                || (case Program.idOf begun.prior.program name |> Maybe.andThen (Program.unitAt begun.prior.program) of
+                        Just ( unit, _ ) ->
+                            not (Set.member unit.label sets.joined)
+
+                        Nothing ->
+                            False
+                   )
+
+        forIndex : List ( Units.UnitId, { file : String, unit : String, asks : List String, said : IndexFile.Asks } )
+        forIndex =
+            List.map
+                (\( unit, ( part, _ ) ) -> ( unit, { file = part.file, unit = part.part.unit, asks = List.map .part part.part.asks, said = Assemble.placed inIndex part.asks } ))
+                made
+
         piece : ( Parts.Index, List Parts.Segment )
         piece =
-            Assemble.pieceOf env begun.files (List.map (\( unit, ( part, _ ) ) -> ( unit, { file = part.file, unit = part.part.unit, asks = List.map .part part.part.asks } )) made)
+            Assemble.pieceOf env begun.files forIndex
     in
     { parts = List.map (Tuple.second >> Tuple.first) made
-    , readers = Assemble.readersFrom env
     , index = Tuple.first piece
     , segments = Dict.fromList (List.map2 (\( unit, _ ) segment -> ( Units.unitLabel unit, segment )) made (Tuple.second piece))
     , whole = Assemble.wholeOf env
@@ -1297,13 +1554,7 @@ assembled begun sets output env =
     , missed = List.map (Reads.OfSpec "offers") (Set.toList (Set.fromList (List.concatMap (Tuple.second >> Tuple.second) made)))
     , times = []
     , output = output
-    , merged =
-        \readers ->
-            Assemble.indexMerged env
-                begun.files
-                readers
-                { index = begun.prior.index, joined = sets.joined }
-                (List.map (\( unit, ( part, _ ) ) -> ( unit, { file = part.file, unit = part.part.unit, asks = List.map .part part.part.asks } )) made)
+    , merged = \() -> Assemble.indexMerged env begun.files { index = begun.prior.index, joined = sets.joined } forIndex (Tuple.first piece).rows
     }
 
 
@@ -1328,13 +1579,11 @@ type alias Ended =
     }
 
 
-{-| The facts of the whole program as a run leaves them for the next build: the parts that its last round made, the file of the readers with the hash that
-names it, and the index. The other parts are the files that they were, and the index names them as the index of the last build did.
+{-| The facts of the whole program as a run leaves them for the next build: the parts that its last round made, and the index. The other parts are the
+files that they were, and the index names them as the index of the last build did, with what each of them asks for as it was.
 -}
 type alias Facts =
     { parts : List Made
-    , readers : Bytes
-    , readersName : String
     , index : Parts.Index
     }
 
@@ -1422,13 +1671,28 @@ that the round is known to ask for (`ahead`, and `Start.wanted`). A part of whic
 `Err` with the reason when a file is missing or is not what the index says.
 -}
 prepared : Start -> Predict.State -> Task Never (Result String ( Start, Predict.State ))
-prepared begun state =
+prepared begun0 state =
     let
         joined : Set String
         joined =
             Predict.predicted state
+
+        -- `ahead` reads the nodes of the parts that have joined.
+        read : Task Never (Result String Start)
+        read =
+            case withNodes (setsOf begun0 joined Set.empty) begun0 of
+                Ok begun ->
+                    case ahead begun joined of
+                        Ok asked ->
+                            reading followsAhead begun joined (Set.union begun.wanted asked)
+
+                        Err reason ->
+                            Task.succeed (Err reason)
+
+                Err reason ->
+                    Task.succeed (Err reason)
     in
-    reading followsAhead begun joined (Set.union begun.wanted (ahead begun joined))
+    read
         |> Task.andThen
             (\found ->
                 case found of
@@ -1461,6 +1725,45 @@ prepared begun state =
             )
 
 
+{-| Reads the files of these parts of the last build for the prediction, which asks for them to see whether what a part of the round says anew of a
+member of a lambda set is said by a part that did not join too (`Predict.wants`). Returns the start with these files among those that were read whole, the
+files, and the milliseconds that the reading took, if anything was read.
+
+A file that cannot be read does not end the run: the prediction then takes the member to have changed, and a part that is concerned by that joins and is
+read as every part that joins.
+
+-}
+witnessed : Start -> List String -> Task Never ( Start, List Parts.Part, List ( String, Int ) )
+witnessed begun labels =
+    let
+        have : Start -> List Parts.Part
+        have from =
+            List.filterMap (\label -> Dict.get label from.whole) labels
+    in
+    if List.all (\label -> Dict.member label begun.whole) labels then
+        Task.succeed ( begun, have begun, [] )
+
+    else
+        clock
+            |> Task.andThen
+                (\t0 ->
+                    reading 0 begun (Set.fromList labels) Set.empty
+                        |> Task.andThen
+                            (\read ->
+                                clock
+                                    |> Task.map
+                                        (\t1 ->
+                                            case read of
+                                                Ok after ->
+                                                    ( after, have after, [ ( "reading for the prediction", t1 - t0 ) ] )
+
+                                                Err _ ->
+                                                    ( begun, have begun, [ ( "reading for the prediction", t1 - t0 ) ] )
+                                        )
+                            )
+                )
+
+
 {-| Tells whether a specialization is one of another part of the last build than those with these labels.
 -}
 isOtherIn : Start -> Set String -> Mono.SpecId -> Bool
@@ -1475,25 +1778,18 @@ isOtherIn begun joined specId =
 
 {-| Returns the specializations of other parts whose rows a round with these parts is known to ask for: those that the parts asked for in the last build,
 those that the nodes of their specializations name, those that say something of a member of a lambda set that the parts asked for, and all specializations of
-a global that a variable of the parts stood for, of which code generation looks for the one that fits a call.
+a global that a variable of the parts stood for, of which code generation looks for the one that fits a call. The result is `Err` when the parts asked
+for a member that is not filed (`Load.Member`).
 -}
-ahead : Start -> Set String -> Set Mono.SpecId
+ahead : Start -> Set String -> Result String (Set Mono.SpecId)
 ahead begun joined =
     let
         (Mono.MonoGraph g) =
             begun.graph
 
-        members : Array Int
-        members =
-            Array.fromList (List.map Tuple.first begun.prior.readers.members)
-
-        memberAt : Int -> Maybe Int
-        memberAt position =
-            Array.get position members |> Maybe.andThen (\hash -> Dict.get hash begun.numbers.members)
-
-        fits : Array Int
-        fits =
-            Array.fromList (List.map Tuple.first begun.prior.readers.fits)
+        specOf : Name -> Maybe Mono.SpecId
+        specOf name =
+            Program.idOf begun.prior.program name |> Maybe.andThen (\id -> Load.numberAt id begun.ids)
 
         -- The specializations of the global that a member stands for.
         standsFor : Int -> List Mono.SpecId
@@ -1511,35 +1807,22 @@ ahead begun joined =
                 _ ->
                     []
 
-        ofReader : Readers.Reader -> Set Mono.SpecId -> Set Mono.SpecId
+        ofReader : IndexFile.Asks -> Set Mono.SpecId -> Result String (Set Mono.SpecId)
         ofReader reader found0 =
-            let
-                found : Set Mono.SpecId
-                found =
-                    List.foldl
-                        (\position acc ->
-                            case Array.get position fits |> Maybe.andThen memberAt of
-                                Just member ->
-                                    List.foldl Set.insert acc (standsFor member)
-
-                                Nothing ->
-                                    acc
-                        )
-                        found0
-                        reader.fits
-            in
-            List.foldl
-                (\position acc ->
-                    case memberAt position |> Maybe.andThen (\member -> Dict.get member begun.holders) of
-                        Just holders ->
-                            List.foldl Set.insert acc holders
-
-                        Nothing ->
-                            acc
+            Result.map2
+                (\fitting members ->
+                    ofMembers reader (List.foldl (\member acc -> List.foldl Set.insert acc (standsFor member)) found0 fitting) members
                 )
+                (Load.membersAt begun.numbers (List.map Tuple.first reader.fits))
+                (Load.membersAt begun.numbers reader.members)
+
+        ofMembers : IndexFile.Asks -> Set Mono.SpecId -> List Int -> Set Mono.SpecId
+        ofMembers reader found members =
+            List.foldl
+                (\member acc -> List.foldl Set.insert acc (Maybe.withDefault [] (Dict.get member begun.holders)))
                 (List.foldl
-                    (\position acc ->
-                        case Array.get position begun.ids |> Maybe.andThen identity of
+                    (\name acc ->
+                        case specOf name of
                             Just specId ->
                                 Set.insert specId acc
 
@@ -1549,23 +1832,23 @@ ahead begun joined =
                     found
                     (reader.early ++ reader.late)
                 )
-                reader.members
+                members
 
-        asked : Set Mono.SpecId
+        asked : Result String (Set Mono.SpecId)
         asked =
             List.foldl
                 (\( row, reader ) found ->
                     if Set.member row.label joined then
-                        ofReader reader found
+                        Maybe.map (\asks -> Result.andThen (ofReader asks) found) (IndexFile.asksIn reader) |> Maybe.withDefault found
 
                     else
                         found
                 )
-                Set.empty
-                (List.map2 Tuple.pair begun.prior.index.parts begun.prior.readers.parts)
+                (Ok Set.empty)
+                (List.map2 Tuple.pair begun.prior.index.parts begun.prior.index.rows)
 
-        named : Set Mono.SpecId
-        named =
+        named : Set Mono.SpecId -> Set Mono.SpecId
+        named found0 =
             Array.foldl
                 (\maybeNode ( specId, found ) ->
                     ( specId + 1
@@ -1581,11 +1864,11 @@ ahead begun joined =
                             found
                     )
                 )
-                ( 0, asked )
+                ( 0, found0 )
                 g.nodes
                 |> Tuple.second
     in
-    Set.filter (isOtherIn begun joined) named
+    Result.map (named >> Set.filter (isOtherIn begun joined)) asked
 
 
 {-| How far the rows that the bodies of read specializations name are read before a round, without a step having asked for them (`reading`): those that
@@ -1608,9 +1891,14 @@ followsOnDemand =
     1
 
 
-{-| Reads the files of the parts with these labels, and of the parts that have the specializations `wanted`, as far as they were not read yet, and adds the
+{-| Opens the files of the parts with these labels, and of the parts that have the specializations `wanted`, as far as they were not opened yet, and adds the
 rows of these specializations to those that were read, and then of those that their bodies name (`Load.Tables.follows`), `follows` times over. A label
 that the last build had no part for is passed over.
+
+Of a file only what is asked for is read (`Compiler.Facts.UnitFile`). A specialization is read at the position that the index has it at, and the file
+must have its name there: if it has another, the file is not the one that the index describes, and the run ends (`wrong-part`). The file of a part
+that has joined is read whole, since the round compares all that the part said with what it makes of it (`stepped`); a file that cannot be read whole
+ends the run (`damaged-part`).
 -}
 reading : Int -> Start -> Set String -> Set Mono.SpecId -> Task Never (Result String Start)
 reading follows begun joined wanted =
@@ -1640,43 +1928,74 @@ reading follows begun joined wanted =
                 |> List.filter (\label -> not (Dict.member label begun.old))
                 |> List.filterMap (\label -> Dict.get label begun.rows)
 
-        addRows : Dict String Parts.Part -> Result String Start
-        addRows old =
-            let
-                ( numbers, tables, next ) =
-                    Dict.foldl
-                        (\label specs acc ->
+        -- The joined parts whose files are open and were not read whole yet.
+        unread : Dict String UnitFile.File -> List ( String, UnitFile.File )
+        unread old =
+            List.filterMap
+                (\label ->
+                    if Dict.member label begun.whole then
+                        Nothing
+
+                    else
+                        Maybe.map (Tuple.pair label) (Dict.get label old)
+                )
+                (Set.toList joined)
+
+        wholeOf : Dict String UnitFile.File -> Result String (Dict String Parts.Part)
+        wholeOf old =
+            List.foldl
+                (\( label, file ) -> Result.andThen (\whole -> Result.fromMaybe "damaged-part" (Maybe.map (\part -> Dict.insert label part whole) (UnitFile.partOf file))))
+                (Ok begun.whole)
+                (unread old)
+
+        rowsOf : Dict String UnitFile.File -> Result String ( Load.Numbers, Load.Tables, Load.Next )
+        rowsOf old =
+            Dict.foldl
+                (\label specs ->
+                    Result.andThen
+                        (\acc ->
                             case Dict.get label old of
-                                Just part ->
-                                    Load.addSpecsBeside part (positionsIn begun part specs) acc
+                                Just file ->
+                                    Result.fromMaybe "wrong-part" (Maybe.map (\positions -> Load.addSpecsBeside file positions acc) (positionsIn begun file specs))
 
                                 Nothing ->
-                                    acc
+                                    Ok acc
                         )
-                        ( begun.numbers, begun.tables, begun.next )
-                        need
+                )
+                (Ok ( begun.numbers, begun.tables, begun.next ))
+                need
 
-                -- The index says that the final program has it, so its part must have the row of code generation.
-                without : Bool
-                without =
-                    Dict.foldl
-                        (\_ specs found ->
-                            found
-                                || Set.foldl
-                                    (\specId any ->
-                                        any || (BitSet.member specId begun.live && Dict.member specId tables.offers && not (Dict.member specId tables.emit) && not (Dict.member specId tables.damaged))
+        addRows : Dict String UnitFile.File -> Result String Start
+        addRows old =
+            Result.map2 Tuple.pair (wholeOf old) (rowsOf old)
+                |> Result.andThen
+                    (\( whole, ( numbers, tables, next ) ) ->
+                        let
+                            -- The index says that the final program has it, so its part must have the row of code generation.
+                            without : Bool
+                            without =
+                                Dict.foldl
+                                    (\_ specs found ->
+                                        found
+                                            || Set.foldl
+                                                (\specId any ->
+                                                    any || (BitSet.member specId begun.live && Dict.member specId tables.offers && not (Dict.member specId tables.emit) && not (Dict.member specId tables.damaged))
+                                                )
+                                                False
+                                                specs
                                     )
                                     False
-                                    specs
-                        )
-                        False
-                        need
-            in
-            if without then
-                Err "untrusted-rows"
+                                    need
+                        in
+                        if Load.waits tables then
+                            Err Load.notFiled
 
-            else
-                Ok { begun | old = old, numbers = numbers, tables = tables, next = next }
+                        else if without then
+                            Err "untrusted-rows"
+
+                        else
+                            Ok { begun | old = old, whole = whole, numbers = numbers, tables = tables, next = next }
+                    )
 
         -- A body that is copied into one of the round's own names more specializations, and the steps ask for these next.
         followed : Start -> Set Mono.SpecId
@@ -1702,12 +2021,12 @@ reading follows begun joined wanted =
                 Set.empty
                 need
     in
-    if List.isEmpty files && Dict.isEmpty need then
+    if List.isEmpty files && Dict.isEmpty need && List.isEmpty (unread begun.old) then
         Task.succeed (Ok begun)
 
     else
-        Files.readParts begun.store files
-            |> Task.map (Result.andThen (\parts -> addRows (List.foldl (\part -> Dict.insert part.label part) begun.old parts)))
+        Files.openParts begun.store files
+            |> Task.map (Result.andThen (\opened -> addRows (List.foldl (\( row, file ) -> Dict.insert row.label file) begun.old (List.map2 Tuple.pair files opened))))
             |> Task.andThen
                 (\read ->
                     case read of
@@ -1728,28 +2047,26 @@ reading follows begun joined wanted =
                 )
 
 
-{-| Returns the positions in a part of those of these specializations that it has.
+{-| Returns the positions of these specializations in the file of their part, which are those that the index has them at, or `Nothing` when the file has
+another name at one of these positions than the index.
 -}
-positionsIn : Start -> Parts.Part -> Set Mono.SpecId -> Set Int
-positionsIn begun part specs =
-    List.foldl
-        (\name ( position, found ) ->
-            ( position + 1
-            , case Dict.get name begun.numbers.specs of
-                Just specId ->
-                    if Set.member specId specs then
-                        Set.insert position found
+positionsIn : Start -> UnitFile.File -> Set Mono.SpecId -> Maybe (Set Int)
+positionsIn begun file specs =
+    Set.foldl
+        (\specId found ->
+            case ( found, Load.placeOf begun.listing specId ) of
+                ( Just positions, Just ( held, position ) ) ->
+                    if UnitFile.nameAt file position == IndexFile.nameAt held.unit.opened position then
+                        Just (Set.insert position positions)
 
                     else
-                        found
+                        Nothing
 
-                Nothing ->
+                _ ->
                     found
-            )
         )
-        ( 0, Set.empty )
-        (List.take (List.length part.specs) part.names)
-        |> Tuple.second
+        (Just Set.empty)
+        specs
 
 
 {-| Makes the round of the parts that have joined, with what `prepared` has read for it in `readMs` milliseconds, and goes on with the next one.
@@ -1759,11 +2076,31 @@ does not depend on rows that none of them asked for.
 
 -}
 roundWith : Start -> Predict.State -> Set Mono.SpecId -> List Round -> Int -> Task Never Ended
-roundWith begun0 state asked done readMs =
+roundWith begun0 state asked0 done readMs =
+    timed "holders ahead" (\() -> opening 3 begun0 (Predict.predicted state) asked0) []
+        |> Task.andThen
+            (\( found, times ) ->
+                case found of
+                    Ok ( begun, opened ) ->
+                        roundOpened begun state { opened | times = times } done readMs
+
+                    Err reason ->
+                        Task.succeed (ended state done Nothing (Just reason))
+            )
+
+
+{-| Does what `roundWith` does, given the start with the nodes of the round and what the round starts with. The rounds after this one keep the nodes that it loads.
+-}
+roundOpened : Start -> Predict.State -> Opening -> List Round -> Int -> Task Never Ended
+roundOpened begun0 state opened done readMs =
     let
         joined : Set String
         joined =
             Predict.predicted state
+
+        asked : Set Mono.SpecId
+        asked =
+            opened.asked
 
         number : Int
         number =
@@ -1772,7 +2109,6 @@ roundWith begun0 state asked done readMs =
         roundOf : Start -> Sets -> List String -> List Made -> Maybe Parts.Index -> List Predict.Join -> List Mono.SpecId -> List ( String, Int ) -> Round
         roundOf begun sets missed parts index joins more times =
             { number = number
-            , readers = Nothing
             , joined = Set.toList joined
             , owned = sets.owned
             , ring = sets.ring
@@ -1786,10 +2122,9 @@ roundWith begun0 state asked done readMs =
             , times = times ++ [ ( "reading", readMs ) ]
             }
 
-        -- Only the newest round keeps what makes the file of the readers, which holds the tables of the round.
         older : List Round
         older =
-            List.map (\round -> { round | readers = Nothing }) done
+            done
 
         new : Predict.State -> List Predict.Join
         new after =
@@ -1810,7 +2145,7 @@ roundWith begun0 state asked done readMs =
             let
                 found : Loads
                 found =
-                    List.foldl (toLoad begun sets) { joins = [], nodes = [], rows = [] } missed
+                    List.foldl (toLoad begun sets) nothingToLoad missed
 
                 next : Predict.State
                 next =
@@ -1831,17 +2166,58 @@ roundWith begun0 state asked done readMs =
                 wanted : Set Mono.SpecId
                 wanted =
                     List.foldl Set.insert begun.wanted found.rows
+
+                -- Every miss of a type is of one that is not filed, so this is something new.
+                typed : Bool
+                typed =
+                    not (List.isEmpty found.types)
             in
-            if List.isEmpty (new next) && Set.size grown == Set.size asked && Set.size wanted == Set.size begun.wanted then
+            if List.isEmpty (new next) && Set.size grown == Set.size asked && Set.size wanted == Set.size begun.wanted && not typed then
                 Task.succeed (ended next (this :: older) Nothing (Just "nothing-new"))
 
             else if number >= 8 then
                 Task.succeed (ended next (this :: older) Nothing (Just "fifth-round"))
 
             else
-                rounds { begun | wanted = wanted } { next | waiting = [] } grown (this :: older)
+                case SpecState.fileInto found.types ( begun.left, begun.graph ) of
+                    Ok ( left, graph ) ->
+                        rounds { begun | wanted = wanted, left = left, graph = graph } { next | waiting = [] } grown (this :: older)
 
-        -- Runs code generation, at most `tries` times more when it misses rows of other parts only.
+                    Err _ ->
+                        Task.succeed (ended next (this :: older) Nothing (Just damaged))
+
+        -- The step that chooses the representations compared the forms of the two types of a meet only where one of the round's own specializations
+        -- is a side (`Steps.representationBeside`). The meets between two others were compared by the build that made their rows, with what that build chose
+        -- for each custom type. Its index says what it chose (`Parts.Index.types` and `layouts`, from `Compiler.Facts.Types.hashesOf`: for every
+        -- custom type whether it is erased and to what, its form, and its constructors with the types of their fields), and the round knows what
+        -- it chose itself when its parts are made. If both say the same of every custom type (`Assemble.sameForms`), the answer for those meets is the one of
+        -- that build, which went on. If not, this returns the comparison of every meet, as the step makes it in a build of the whole program.
+        -- This is a guard, so that a fault of the compiler that a full build would report is reported here too. No program is known in which it finds
+        -- something. It is asked for the last round only, before the output is made. Of a meet that a round before that one did not compare, both sides are
+        -- others in the last round too, and it is compared then, or one side has joined, and the step that chooses the representations compared it.
+        otherForms : Start -> Sets -> Generated -> Maybe (() -> List String)
+        otherForms begun sets made =
+            if Assemble.sameForms begun.prior.index made.whole then
+                Nothing
+
+            else
+                Just
+                    (\() ->
+                        let
+                            (Mono.MonoGraph mono) =
+                                begun.graph
+                        in
+                        Steps.twoFormsBeside
+                            { nodes = Tuple.first (factsOf begun sets (givenOf begun sets))
+                            , homeTypes = mono.lambdaFacts.homeTypes
+                            , incomplete = incompleteOf begun sets
+                            }
+                            begun.config
+                            begun.typeEnv
+                            (graphOf (firstLambda begun0) begun sets)
+                    )
+
+        -- Runs code generation, at most `tries` times more when it misses rows of other parts only. It asks for no types.
         generating : Int -> Start -> Passed -> Task Never Ended
         generating tries begun passed =
             generate begun passed
@@ -1859,29 +2235,19 @@ roundWith begun0 state asked done readMs =
                                     let
                                         found : Loads
                                         found =
-                                            List.foldl (toLoad begun passed.sets) { joins = [], nodes = [], rows = [] } made.missed
+                                            List.foldl (toLoad begun passed.sets) nothingToLoad made.missed
                                     in
-                                    if tries > 0 && not (List.isEmpty found.rows) && List.isEmpty found.nodes then
-                                        clock
+                                    if tries > 0 && not (List.isEmpty found.rows) && List.isEmpty found.nodes && List.isEmpty found.types then
+                                        readingMore joined asked found.rows { begun = begun, sets = passed.sets, given = passed.given, erase = identity, value = (), times = made.times }
                                             |> Task.andThen
-                                                (\t0 ->
-                                                    reading followsOnDemand begun joined (List.foldl Set.insert begun.wanted found.rows)
-                                                        |> Task.andThen (\read -> clock |> Task.map (\t1 -> ( read, t1 - t0 )))
-                                                )
-                                            |> Task.andThen
-                                                (\( read, ms ) ->
+                                                (\read ->
                                                     case read of
                                                         Err reason ->
                                                             Task.succeed (ended state done Nothing (Just reason))
 
                                                         Ok after ->
-                                                            let
-                                                                sets : Sets
-                                                                sets =
-                                                                    setsOf after joined asked
-                                                            in
-                                                            if hasRoom passed.floor after then
-                                                                generating (tries - 1) after { passed | begun = after, sets = sets, given = givenOf after sets, times = ( "reading more", ms ) :: made.times }
+                                                            if hasRoom passed.floor after.begun then
+                                                                generating (tries - 1) after.begun { passed | begun = after.begun, sets = after.sets, given = after.given, times = after.times }
 
                                                             else
                                                                 withMissed begun passed.sets made.missed made.times
@@ -1920,16 +2286,7 @@ roundWith begun0 state asked done readMs =
                     (\( ( whole, bundle ), ms, t1 ) ->
                         case ( ( whole.output, bundle ), whole.refused ) of
                             ( ( Just ( fragments, census ), Just bytes ), _ ) ->
-                                let
-                                    readers : Bytes
-                                    readers =
-                                        Readers.encode (Tuple.second (readersOf begun joined made.parts made.readers))
-
-                                    readersName : String
-                                    readersName =
-                                        Rows.hashOf readers
-                                in
-                                case made.merged readersName of
+                                case made.merged () of
                                     Err reason ->
                                         Task.succeed (ended after (this :: older) Nothing (Just reason))
 
@@ -1940,7 +2297,7 @@ roundWith begun0 state asked done readMs =
                                                     let
                                                         timed_ : Round
                                                         timed_ =
-                                                            { this | times = ( "the readers and the index", t2 - t1 ) :: ( "the whole output", ms ) :: this.times }
+                                                            { this | times = ( "the index", t2 - t1 ) :: ( "the whole output", ms ) :: this.times }
 
                                                         run_ : Ended
                                                         run_ =
@@ -1957,7 +2314,7 @@ roundWith begun0 state asked done readMs =
                                                                 , pool = Backend.poolText census.pool
                                                                 , ms = ms
                                                                 }
-                                                        , facts = Just { parts = made.parts, readers = readers, readersName = readersName, index = index }
+                                                        , facts = Just { parts = made.parts, index = index }
                                                     }
                                                 )
 
@@ -1974,19 +2331,35 @@ roundWith begun0 state asked done readMs =
 
         -- Compares the new facts of the round's parts with the old ones, and goes on with the parts that join.
         stepped : Start -> Sets -> Generated -> Task Never Ended
-        stepped begun sets made =
+        stepped before sets made =
+            let
+                added : Predict.Added
+                added =
+                    { piece = { index = made.index, segments = made.segments, parts = List.map .part made.parts }
+                    , old = List.filterMap (\label -> Dict.get label before.whole) (Set.toList joined)
+                    }
+            in
             timed "prediction"
                 (\() ->
-                    Predict.step begun.config
-                        made.whole
-                        { piece = { index = made.index, segments = made.segments, parts = List.map .part made.parts }
-                        , old = List.filterMap (\label -> Dict.get label begun.old) (Set.toList joined)
-                        }
-                        (Predict.again made.whole begun.unnamed state)
+                    let
+                        started : Predict.State
+                        started =
+                            Predict.again made.whole before.unnamed state
+                    in
+                    ( started, Predict.compare made.whole added started )
                 )
-                made.times
+                []
                 |> Task.andThen
-                    (\( outcome, times ) ->
+                    (\( ( started, differing ), first ) ->
+                        witnessed before (Predict.wants differing)
+                            |> Task.andThen
+                                (\( begun, files, read ) ->
+                                    timed "prediction" (\() -> Predict.stepWith begun.config made.whole added differing files started) first
+                                        |> Task.map (\( outcome, both ) -> ( begun, outcome, ( "prediction", List.foldl (Tuple.second >> (+)) 0 both ) :: read ++ made.times ))
+                                )
+                    )
+                |> Task.andThen
+                    (\( begun, outcome, times ) ->
                         let
                             ( next, gaveUp ) =
                                 case outcome of
@@ -2003,17 +2376,46 @@ roundWith begun0 state asked done readMs =
                             after =
                                 Predict.join made.moved next
 
-                            made_ : Round
-                            made_ =
-                                roundOf begun sets [] made.parts (Just made.index) (new after) [] times
-
                             this : Round
                             this =
-                                { made_ | readers = Just made.readers }
+                                roundOf begun sets [] made.parts (Just made.index) (new after) [] times
                         in
                         case ( gaveUp, new after ) of
                             ( Nothing, [] ) ->
-                                finishing begun sets made this after
+                                case otherForms begun sets made of
+                                    Nothing ->
+                                        finishing begun sets made this after
+
+                                    Just compare ->
+                                        timed "forms: others" compare this.times
+                                            |> Task.andThen
+                                                (\( faults, timesNow ) ->
+                                                    let
+                                                        guarded : Round
+                                                        guarded =
+                                                            { this | times = timesNow }
+                                                    in
+                                                    if List.isEmpty faults then
+                                                        finishing begun sets made guarded after
+
+                                                    else
+                                                        -- As when the step that chooses the representations finds them (`passes`).
+                                                        Task.succeed
+                                                            (ended after
+                                                                (guarded :: older)
+                                                                Nothing
+                                                                (Just
+                                                                    ("representation-failed what="
+                                                                        ++ String.join "-"
+                                                                            (String.words
+                                                                                (String.left 200
+                                                                                    (String.fromInt (List.length faults) ++ " representation faults\n" ++ String.join "\n" faults)
+                                                                                )
+                                                                            )
+                                                                    )
+                                                                )
+                                                            )
+                                                )
 
                             ( Just Predict.NothingNew, _ :: _ ) ->
                                 -- A part joined for what only this build knows, so there is something new.
@@ -2030,7 +2432,7 @@ roundWith begun0 state asked done readMs =
                                     rounds begun after asked (this :: older)
                     )
     in
-    passes begun0 joined asked
+    passes begun0 joined opened
         |> Task.andThen
             (\result ->
                 case result of
@@ -2109,13 +2511,27 @@ specText begun sets specId =
         ]
 
 
-{-| What to do about what a round missed: parts to join, each with the reason, nodes to load, and specializations of other parts whose rows are to be read.
+{-| What to do about what a round missed: parts to join, each with the reason, nodes to load, types to file, and specializations of other parts whose rows are to be read.
 -}
 type alias Loads =
     { joins : List Predict.Join
     , nodes : List Mono.SpecId
+    , types : List Mono.SpecId
     , rows : List Mono.SpecId
     }
+
+
+nothingToLoad : Loads
+nothingToLoad =
+    { joins = [], nodes = [], types = [], rows = [] }
+
+
+{-| The tables that have the type of a specialization as the monomorphizer gave it (`Reads.candidatesOf`). What these miss is a type that the graph has left
+in the state file (`SpecState.fileInto`), whatever is known of the rows.
+-}
+typeTables : List String
+typeTables =
+    [ "candidates" ]
 
 
 {-| Says what to do about something that was not loaded. The first function that holds a lambda is only needed for its node. Of a specialization of another
@@ -2137,8 +2553,11 @@ toLoad begun sets asked loads =
             else
                 loads
 
-        Reads.OfSpec _ specId ->
-            if unread specId then
+        Reads.OfSpec table specId ->
+            if List.member table typeTables then
+                { loads | types = specId :: loads.types }
+
+            else if unread specId then
                 { loads | rows = specId :: loads.rows }
 
             else
@@ -2196,8 +2615,7 @@ Every part of the last round must be the file that the build wrote for it, which
 its unit, and the unit must have the same bytes. The rows of the index for these specializations must say the same. Every part that did not join here
 must be the file that it was, and the rows of the index for its specializations those of the last build: a part that the build changed and that did not
 join was wrongly called unchanged, whatever the rounds were. What the index says of the whole program must be what the last round made of it
-(`tablesDiffer`). The file of the readers that follows from the last round and from the file of the last build must be the one that the build wrote
-(`readersDiffer`). `built` has the bytes of the output that the build wrote, and the whole output of the run must be the same bytes (`outputDiffers`).
+(`tablesDiffer`). What each part asks of the rest of the program is in its segment of the index, and is compared with it. `built` has the bytes of the output that the build wrote, and the whole output of the run must be the same bytes (`outputDiffers`).
 
 That the last round is one run of the passes on the last set of parts makes its parts right only if what it read of the others still holds, and it says
 nothing of what no round makes. So the comparison covers every part, every row of the index and the whole output, and not only what the rounds made.
@@ -2274,7 +2692,7 @@ check store key written begun run_ maybePredicted built =
                                                     []
 
                                                 else
-                                                    differingFrom index last |> List.take 16 |> List.map (\part -> ( part.label, Parts.encodePart part.part ))
+                                                    differingFrom index last |> List.take 16 |> List.map (\part -> ( part.label, part.bytes ))
                                             }
                                         )
                     )
@@ -2282,7 +2700,7 @@ check store key written begun run_ maybePredicted built =
 
 {-| Says whether the index that the run leaves for the next build is another one than the index that the build wrote, and then which list of it differs
 first and where. The index of the run has the rows of the parts that did not join as they were in the index of the last build, with other positions, and
-names the files of the parts and the file of the readers. So when the two are the same, a build that only runs the rounds leaves the facts of a build that
+names the files of the parts. So when the two are the same, a build that only runs the rounds leaves the facts of a build that
 makes everything.
 -}
 indexDiffers : Ended -> Parts.Index -> Maybe String
@@ -2321,7 +2739,6 @@ indexDiffers run_ theirs =
             -- The rows of the parts are bytes, which are compared by their hashes.
             firstOf
                 [ list "the hashes of the state file and of the definitions" (\index -> [ index.state, index.definitions ])
-                , list "the name of the file of the readers" (\index -> [ index.readers ])
                 , list "the parts" .parts
                 , list "the rows of the specializations of a part" (\index -> List.map Rows.hashOf index.rows)
                 , list "the units of the modules" .buckets
@@ -2331,6 +2748,11 @@ indexDiffers run_ theirs =
                 , list "the tables of the types with another form" (\index -> [ ( index.forms.strings, index.forms.rows ) ])
                 , list "the erased types" (\index -> index.forms.erased)
                 , list "the types with another form" (\index -> index.forms.nullable ++ index.forms.tagged)
+                , list "the custom types" .types
+                , list "the layouts" .layouts
+                , list "what the members stand for" .origins
+                , list "the members" .members
+                , list "the types that are another one once wrappers are erased" .erased
                 ]
                 |> Maybe.map (\what -> "the partial run leaves another index than the build wrote: " ++ what)
 
@@ -2428,7 +2850,7 @@ againstPrediction run_ predicted =
 
 
 {-| The lines `FACTS partial=` and `FACTS partialRound=` of a run, `FACTS partialOutput=` for the whole output if the run made it, and
-`FACTS partialMissed=` with what the last round asked for and did not have, if the run gave up after such a round.
+`FACTS partialMissed=` after each round that asked for something it did not have, with the first twelve of these.
 -}
 summaryOf : Start -> Ended -> List String
 summaryOf begun run_ =
@@ -2459,6 +2881,15 @@ summaryOf begun run_ =
                 , "steps=" ++ ms round.times
                 ]
 
+        -- What ended a round that no part joined after says which step should have asked for it earlier.
+        missedLine : Round -> List String
+        missedLine round =
+            if List.isEmpty round.missed then
+                []
+
+            else
+                [ "partialMissed=" ++ String.fromInt (List.length round.missed) ++ " what=" ++ String.replace " " "-" (String.join ";" (List.take 12 round.missed)) ]
+
         reasons : String
         reasons =
             Dict.toList run_.reasons |> List.map (\( reason, n ) -> reason ++ ":" ++ String.fromInt n) |> String.join ","
@@ -2484,7 +2915,7 @@ summaryOf begun run_ =
         , "start=" ++ ms begun.times
         , "roundsMs=" ++ String.fromInt (List.foldl (\round n -> n + total round.times) 0 run_.rounds)
         ]
-        :: List.map roundLine run_.rounds
+        :: List.concatMap (\round -> roundLine round :: missedLine round) run_.rounds
         ++ (case run_.output of
                 Just output ->
                     [ String.join " "
@@ -2499,17 +2930,6 @@ summaryOf begun run_ =
                     ]
 
                 Nothing ->
-                    []
-           )
-        ++ (case ( run_.gaveUp, List.reverse run_.rounds ) of
-                ( Just _, round :: _ ) ->
-                    if List.isEmpty round.missed then
-                        []
-
-                    else
-                        [ "partialMissed=" ++ String.fromInt (List.length round.missed) ++ " what=" ++ String.replace " " "-" (String.join ";" (List.take 12 round.missed)) ]
-
-                _ ->
                     []
            )
 
@@ -2585,8 +3005,8 @@ compared store begun run_ last predicted index =
             Task.succeed (Just ("the partial run made a part that the build has not: " ++ label))
 
         ( _, ( part :: _, _ ) ) ->
-            Task.map3
-                (\read reads readers ->
+            Task.map2
+                (\read reads ->
                     Just
                         (String.concat
                             [ "the partial run made other facts for "
@@ -2599,14 +3019,15 @@ compared store begun run_ last predicted index =
                             , reads
                             , ". "
 
-                            -- The answers about types, layouts and members are in the file of the readers, with what each part asks for.
-                            , Maybe.withDefault "What the parts ask of types, layouts and members, and the answers, are those of the build" readers
+                            -- What each part asks for is in its segment of the index, and the answers about types, layouts and members are in its tables.
+                            , Maybe.withDefault "The rows of the index and what the parts ask for are those of the build" (rowsDiffer last index)
+                            , ". "
+                            , Maybe.withDefault "The tables of the index are those of the build" (tablesDiffer (Maybe.map Assemble.tablesOf last.index) index)
                             ]
                         )
                 )
                 (Files.readParts store (List.filter (\row -> row.label == part.label) index.parts))
                 (readsDiffer store index part)
-                (readersDiffer store begun joined last.parts last.readers index)
 
         ( _, ( _, label :: _ ) ) ->
             Task.succeed
@@ -2629,168 +3050,6 @@ compared store begun run_ last predicted index =
 
                 Nothing ->
                     unitsDiffer store (Maybe.withDefault Dict.empty (Maybe.map .fragments run_.output)) last.parts
-                        |> Task.andThen
-                            (\wrong ->
-                                case wrong of
-                                    Just _ ->
-                                        Task.succeed wrong
-
-                                    Nothing ->
-                                        readersDiffer store begun joined last.parts last.readers index
-                            )
-
-
-{-| Makes the file of the readers as a build would that has only run the rounds: what the parts of the last round ask for is new, and what the other parts
-ask for is what the file of the last build says, by names that are the same in every build. It must be the file that the build wrote. If it is not, the
-result says what differs first. `parts` are the parts of the last round and `readers` what makes the file with its tables. A run without a round has no
-parts, and the tables of its start (`Start.readers`): the file lists every custom type of the program, so it can be another one though no part joined.
--}
-readersDiffer : Store -> Start -> Set String -> List Made -> Maybe (List Name -> List Readers.Asks -> Readers) -> Parts.Index -> Task Never (Maybe String)
-readersDiffer store begun joined parts readers index =
-    case readers of
-        Nothing ->
-            Task.succeed (Just "the partial run did not keep what makes the file of the readers")
-
-        Just from ->
-            let
-                ( labels, ours ) =
-                    readersOf begun joined parts from
-            in
-            if Rows.hashOf (Readers.encode ours) == index.readers then
-                Task.succeed Nothing
-
-            else
-                Files.readReaders store index
-                    |> Task.map
-                        (\read ->
-                            case read of
-                                Err reason ->
-                                    Just ("the file of the readers that the build wrote cannot be read: " ++ reason)
-
-                                Ok theirs ->
-                                    Just ("the partial run makes another file of the readers: " ++ readersDifference labels (List.map .label index.parts) ours theirs)
-                        )
-
-
-{-| Makes the file of the readers of the whole program after the rounds, and returns it with the labels of its parts in order: what the parts of the last
-round (`parts`) ask for is new, and what every other part that did not join asks for is what the file of the last build says, by names that are the same in
-every build. `from` makes the file with the tables of the last round (`Assemble.readersFrom`).
--}
-readersOf : Start -> Set String -> List Made -> (List Name -> List Readers.Asks -> Readers) -> ( List String, Readers )
-readersOf begun joined parts from =
-    let
-        made : Dict String Made
-        made =
-            Dict.fromList (List.map (\part -> ( part.label, part )) parts)
-
-        oldNames : Array Name
-        oldNames =
-            begun.prior.program.names
-
-        -- The parts of the last build that did not join, each with the names of its specializations and with what it asks for.
-        old : Dict String ( List Name, Readers.Asks )
-        old =
-            List.foldl
-                (\( row, reader ) ( at, acc ) ->
-                    ( at + row.specs
-                    , if Set.member row.label joined then
-                        acc
-
-                      else
-                        Dict.insert row.label ( Array.toList (Array.slice at (at + row.specs) oldNames), Readers.asksOf begun.prior.readers oldNames reader ) acc
-                    )
-                )
-                ( 0, Dict.empty )
-                (List.map2 Tuple.pair begun.prior.index.parts begun.prior.readers.parts)
-                |> Tuple.second
-
-        labels : List String
-        labels =
-            Set.toList (Set.union (Set.fromList (Dict.keys old)) (Set.fromList (Dict.keys made)))
-                |> List.sortBy Units.unitOfLabel
-
-        entries : List ( List Name, Readers.Asks )
-        entries =
-            List.filterMap
-                (\label ->
-                    case Dict.get label made of
-                        Just part ->
-                            Just ( part.names, part.asks )
-
-                        Nothing ->
-                            Dict.get label old
-                )
-                labels
-    in
-    ( labels, from (List.concatMap Tuple.first entries) (List.map Tuple.second entries) )
-
-
-{-| Says where two files of the readers differ first, given the labels of the parts of each in order.
--}
-readersDifference : List String -> List String -> Readers -> Readers -> String
-readersDifference ourLabels theirLabels ours theirs =
-    let
-        counted : String -> List a -> List a -> Maybe String
-        counted what a b =
-            if a == b then
-                Nothing
-
-            else
-                Just (what ++ " (" ++ String.fromInt (List.length a) ++ " here, " ++ String.fromInt (List.length b) ++ " in the build)")
-
-        lists : List String
-        lists =
-            List.filterMap identity
-                [ counted "the types" ours.types theirs.types
-                , counted "the layouts" ours.layouts theirs.layouts
-                , counted "what the members stand for" ours.origins theirs.origins
-                , counted "the members" ours.members theirs.members
-                , counted "the fits" ours.fits theirs.fits
-                , counted "the erased types" ours.erased theirs.erased
-                ]
-
-        ofPart : ( String, Readers.Reader ) -> ( String, Readers.Reader ) -> Maybe String
-        ofPart ( label, a ) ( _, b ) =
-            if a == b then
-                Nothing
-
-            else
-                Just
-                    (label
-                        ++ ": "
-                        ++ String.join ", "
-                            (List.filterMap identity
-                                [ counted "types" a.types b.types
-                                , counted "layouts" a.layouts b.layouts
-                                , counted "members" a.members b.members
-                                , counted "fits" a.fits b.fits
-                                , counted "early" a.early b.early
-                                , counted "late" a.late b.late
-                                , counted "lost" (List.repeat a.lost ()) (List.repeat b.lost ())
-                                ]
-                            )
-                    )
-
-        parts : List String
-        parts =
-            if ourLabels /= theirLabels then
-                [ "the parts are not the same or not in the same order" ]
-
-            else
-                List.filterMap identity (List.map2 ofPart (List.map2 Tuple.pair ourLabels ours.parts) (List.map2 Tuple.pair theirLabels theirs.parts))
-    in
-    case ( lists, parts ) of
-        ( [], [] ) ->
-            "nothing that is compared here"
-
-        _ ->
-            String.join "; " (lists ++ List.take 4 parts)
-                ++ (if List.length parts > 4 then
-                        "; and " ++ String.fromInt (List.length parts - 4) ++ " more parts"
-
-                    else
-                        ""
-                   )
 
 
 {-| Says which of the reads that a part of the run made of the specializations of other parts had another answer than the build has for them. The answers
@@ -2890,7 +3149,7 @@ differenceOf label ours maybeTheirs =
             let
                 kinds : List ( String, Parts.SpecRows -> Maybe Parts.Stored )
                 kinds =
-                    [ ( "source", .source ), ( "inline", .inline ), ( "optimize", .optimize ), ( "closures", .closures ), ( "emit", .emit ) ]
+                    [ ( "source", .source ), ( "inline", .inline ), ( "optimize", .optimize ), ( "closures", .closures ), ( "emit", .emit ), ( "adds", .adds ), ( "graph", .graph ), ( "chain", .chain ) ]
 
                 saidIn : Parts.Part -> Dict String (List ( String, Name ))
                 saidIn part =
@@ -3054,7 +3313,7 @@ indexRowsDiffer what ours theirs labels =
         rowsIn from =
             Dict.foldl
                 (\label bytes acc ->
-                    case ( Set.member label other, Parts.decodeSegment bytes ) of
+                    case ( Set.member label other, IndexFile.decodeSegment bytes ) of
                         ( True, Just segment ) ->
                             let
                                 source : Program.Source
@@ -3067,7 +3326,7 @@ indexRowsDiffer what ours theirs labels =
 
                                 links : Hashes.Links
                                 links =
-                                    { stringOf = Hashes.digestIn hashes.strings, rowOf = Hashes.digestIn hashes.rows, nameOf = Hashes.digestIn source.names, closureOf = \i -> Maybe.withDefault "" (Array.get i source.strings) }
+                                    { stringOf = Hashes.digestIn hashes.strings, rowOf = Hashes.digestIn hashes.rows, nameOf = \i -> Maybe.withDefault ( 0, 0 ) (source.nameAt i), closureOf = \i -> Maybe.withDefault "" (source.stringAt i) }
                             in
                             List.foldl
                                 (\( name, row ) ->
@@ -3131,9 +3390,50 @@ indexRowsDiffer what ours theirs labels =
                             found
 
                         Nothing ->
-                            -- The rows say the same, and are not the same bytes.
-                            Just (what ++ ": the bytes of the rows in " ++ String.join " " (List.take 4 (Set.toList other)))
+                            -- The rows say the same, and the segments are not the same bytes: what a part asks for is another thing, or the bytes are.
+                            case List.filterMap (\label -> asksDiffer label (Dict.get label (bytesIn ours)) (Dict.get label (bytesIn theirs))) (Set.toList other) of
+                                first :: _ ->
+                                    Just (what ++ ": " ++ first)
+
+                                [] ->
+                                    Just (what ++ ": the bytes of the rows in " ++ String.join " " (List.take 4 (Set.toList other)))
                )
+
+
+{-| Says what a part asks for in one segment of the index and not in the same way in another, by the kinds of ask with how many there are of each.
+-}
+asksDiffer : String -> Maybe Bytes -> Maybe Bytes -> Maybe String
+asksDiffer label ours theirs =
+    let
+        counted : String -> List a -> List a -> Maybe String
+        counted kind a b =
+            if a == b then
+                Nothing
+
+            else
+                Just (kind ++ " (" ++ String.fromInt (List.length a) ++ " here, " ++ String.fromInt (List.length b) ++ " in the build)")
+    in
+    case ( Maybe.andThen IndexFile.asksIn ours, Maybe.andThen IndexFile.asksIn theirs ) of
+        ( Just a, Just b ) ->
+            case
+                List.filterMap identity
+                    [ counted "types" a.types b.types
+                    , counted "layouts" a.layouts b.layouts
+                    , counted "members" a.members b.members
+                    , counted "fits" a.fits b.fits
+                    , counted "early" a.early b.early
+                    , counted "late" a.late b.late
+                    , counted "lost" (List.repeat a.lost ()) (List.repeat b.lost ())
+                    ]
+            of
+                [] ->
+                    Nothing
+
+                kinds ->
+                    Just ("what " ++ label ++ " asks for: " ++ String.join ", " kinds)
+
+        _ ->
+            Nothing
 
 
 {-| Says what the index of the build has for the parts that did not join that the index of the last build had not: a build that makes only the parts

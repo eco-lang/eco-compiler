@@ -1,6 +1,6 @@
 module Compiler.PreMono.EntryPrep exposing
-    ( Assigned, Flags(..), FlagsInit, assignIn
-    , flagsDecoderName, findEntryPointId, findNodeAnnotationType
+    ( Assigned, Flags(..), FlagsInit, assignIn, assignInBeside, assignMoreIn
+    , flagsDecoderName, findEntryPointId, findEntryPointIn, findNodeAnnotationType
     )
 
 {-| Monomorphization starts from a typed graph in which every type variable,
@@ -31,8 +31,8 @@ module. An entry of another kind, such as one in a recursive group, is not found
 `findEntryPointId` and `findNodeAnnotationType` look up the entry and a node's
 annotation, in a graph from before or after the assignment.
 
-@docs Assigned, Flags, FlagsInit, assignIn
-@docs flagsDecoderName, findEntryPointId, findNodeAnnotationType
+@docs Assigned, Flags, FlagsInit, assignIn, assignInBeside, assignMoreIn
+@docs flagsDecoderName, findEntryPointId, findEntryPointIn, findNodeAnnotationType
 
 -}
 
@@ -45,6 +45,7 @@ import Compiler.IR.Canonical.Alias as Type
 import Compiler.IR.Runtime.EcoEnvironment as EcoEnvironment
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.SharedType as SharedType
+import Compiler.IR.Typed.Stub as Stub
 import Compiler.PreMono.AssignMVarIds as AssignMVarIds
 import Data.Map as DMap
 import Data.Set as EverySet
@@ -100,18 +101,65 @@ The pair is passed to `AssignMVarIds.assignIds` as its `useSolverRoots` and
 
 -}
 assignIn : ( Bool, Bool ) -> ModuleName.Canonical -> Name -> TOpt.GlobalGraph SharedType.Var -> Assigned
-assignIn ( useSolverRoots, censusOn ) entryHome entryPointName graph =
+assignIn how entryHome entryPointName graph =
+    (assignInBeside how entryHome entryPointName DMap.empty graph).assigned
+
+
+{-| Does what `assignIn` does for a program without the bodies of the definitions in `outside`,
+which are returned with their ids. The entry may be one of them.
+-}
+assignInBeside :
+    ( Bool, Bool )
+    -> ModuleName.Canonical
+    -> Name
+    -> AssignMVarIds.Outside SharedType.Var
+    -> TOpt.GlobalGraph SharedType.Var
+    -> { assigned : Assigned, outside : AssignMVarIds.Outside TypeIds.MVarId }
+assignInBeside ( useSolverRoots, censusOn ) entryHome entryPointName outside graph =
     let
         ( graphWithFlags, flagsKind ) =
-            insertFlagsInitNode entryHome entryPointName graph
+            insertFlagsInitNode entryHome entryPointName outside graph
 
-        ( assignedGraph, mvarState ) =
-            AssignMVarIds.assignIds useSolverRoots censusOn graphWithFlags
+        done : { graph : TOpt.GlobalGraph TypeIds.MVarId, outside : AssignMVarIds.Outside TypeIds.MVarId, state : AssignMVarIds.GlobalMVarState }
+        done =
+            AssignMVarIds.assignBeside useSolverRoots censusOn outside graphWithFlags
 
-        (TOpt.GlobalGraph assignedNodes _ _ _) =
-            assignedGraph
+        assignedNodes : DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId)
+        assignedNodes =
+            case done.graph of
+                TOpt.GlobalGraph nodes _ _ _ ->
+                    nodes
     in
-    { graph = assignedGraph
+    { outside = done.outside
+    , assigned = assignedWith entryHome flagsKind assignedNodes done
+    }
+
+
+{-| Gives ids to the modules for which `isWanted` holds, of a program of which the others have theirs
+(`AssignMVarIds.assignMore`). `outside` and the graph are those of `assignInBeside`, with the bodies of these modules. Only
+these modules are in the graph that is returned.
+-}
+assignMoreIn :
+    AssignMVarIds.Numbering
+    -> ( Bool, Bool )
+    -> ModuleName.Canonical
+    -> Name
+    -> (TOpt.Global -> Bool)
+    -> AssignMVarIds.Outside SharedType.Var
+    -> TOpt.GlobalGraph SharedType.Var
+    -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState )
+assignMoreIn numbering ( useSolverRoots, censusOn ) entryHome entryPointName isWanted outside graph =
+    case insertFlagsInitNode entryHome entryPointName outside graph of
+        ( TOpt.GlobalGraph nodes fields annotations roots, _ ) ->
+            AssignMVarIds.assignMore numbering
+                useSolverRoots
+                censusOn
+                (TOpt.GlobalGraph (DMap.filter (\g _ -> isWanted g) nodes) fields (DMap.filter (\g _ -> isWanted g) annotations) roots)
+
+
+assignedWith : ModuleName.Canonical -> FlagsKind -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId) -> { a | graph : TOpt.GlobalGraph TypeIds.MVarId, state : AssignMVarIds.GlobalMVarState } -> Assigned
+assignedWith entryHome flagsKind assignedNodes done =
+    { graph = done.graph
     , flags =
         case flagsKind of
             Host ->
@@ -127,7 +175,7 @@ assignIn ( useSolverRoots, censusOn ) entryHome entryPointName graph =
 
             None ->
                 NoFlags
-    , mvarState = mvarState
+    , mvarState = done.state
     , entryHome = entryHome
     }
 
@@ -153,12 +201,13 @@ type FlagsKind
 and the kind of the entry's flags, as `classifyFlags` decides for the entry named
 `entryPointName`; a missing entry has `None`.
 
-The entry is the `Define` or `TrackedDefine` with that name in `entryHome`.
+The entry is the `Define` or `TrackedDefine` with that name in `entryHome`, or the definition in
+`outside`.
 
 -}
-insertFlagsInitNode : ModuleName.Canonical -> Name -> TOpt.GlobalGraph SharedType.Var -> ( TOpt.GlobalGraph SharedType.Var, FlagsKind )
-insertFlagsInitNode entryHome entryPointName ((TOpt.GlobalGraph nodes _ _ _) as graph) =
-    case findEntryPointId entryHome entryPointName nodes of
+insertFlagsInitNode : ModuleName.Canonical -> Name -> AssignMVarIds.Outside SharedType.Var -> TOpt.GlobalGraph SharedType.Var -> ( TOpt.GlobalGraph SharedType.Var, FlagsKind )
+insertFlagsInitNode entryHome entryPointName outside ((TOpt.GlobalGraph nodes _ _ _) as graph) =
+    case findEntryPointIn entryHome entryPointName outside nodes of
         Nothing ->
             ( graph, None )
 
@@ -224,6 +273,18 @@ findEntryPointId entryHome entryPointName nodes =
             TOpt.Global entryHome entryPointName
     in
     Maybe.map (Tuple.pair global) (findNodeAnnotationType global nodes)
+
+
+{-| `findEntryPointId` for a program without the bodies of the definitions in `outside`, of which the entry may be one.
+-}
+findEntryPointIn : ModuleName.Canonical -> Name -> AssignMVarIds.Outside id -> DMap.Dict String TOpt.Global (TOpt.Node id) -> Maybe ( TOpt.Global, Can.Type id )
+findEntryPointIn entryHome entryPointName outside nodes =
+    case DMap.get TOpt.toComparableGlobal (TOpt.Global entryHome entryPointName) outside of
+        Just (Stub.Body definition) ->
+            Just ( TOpt.Global entryHome entryPointName, definition.tipe )
+
+        _ ->
+            findEntryPointId entryHome entryPointName nodes
 
 
 {-| Returns the annotation type of the node at `global` when it is a `Define` or

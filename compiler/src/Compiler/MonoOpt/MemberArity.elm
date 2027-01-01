@@ -1,5 +1,5 @@
 module Compiler.MonoOpt.MemberArity exposing
-    ( MemberArity(..), ParamCounts, Sources, arities
+    ( MemberArity(..), ParamCounts, Sources, arities, aritiesWhenAsked
     , SetClass(..), classify, setArity
     , Facts, factsOfNode, nodeArity
     )
@@ -20,7 +20,7 @@ through that arrow can split its arguments at that number.
 `classify` looks up the members of one callee's set and says whether they agree,
 and `setArity` gives the number they agree on.
 
-@docs MemberArity, ParamCounts, Sources, arities
+@docs MemberArity, ParamCounts, Sources, arities, aritiesWhenAsked
 @docs SetClass, classify, setArity
 @docs Facts, factsOfNode, nodeArity
 
@@ -198,7 +198,23 @@ the program shows its arity. A member with neither is `Absent`.
 
 -}
 arities : Sources -> Reads.MemberTable MemberArity
-arities sources =
+arities =
+    aritiesBy Reads.deriveMembers
+
+
+{-| Returns a table that answers what the table of `arities` answers for each member, and finds the answer when the member is asked for
+(`Reads.deriveMembersWhenAsked`).
+-}
+aritiesWhenAsked : Sources -> Reads.MemberTable MemberArity
+aritiesWhenAsked =
+    aritiesBy Reads.deriveMembersWhenAsked
+
+
+aritiesBy :
+    ((Int -> Reads.Read ParamCounts -> Reads.Read Mono.MemberOrigin -> Reads.Read MemberArity) -> Reads.MemberTable ParamCounts -> Reads.MemberTable Mono.MemberOrigin -> Reads.MemberTable MemberArity)
+    -> Sources
+    -> Reads.MemberTable MemberArity
+aritiesBy derive sources =
     let
         globalArity : ModuleName.Canonical -> Name -> (Int -> Int) -> Reads.Read MemberArity
         globalArity home name left =
@@ -273,7 +289,7 @@ arities sources =
                 Reads.NotLoaded miss ->
                     Reads.NotLoaded miss
     in
-    Reads.deriveMembers ofBoth sources.closures sources.origins
+    derive ofBoth sources.closures sources.origins
 
 
 {-| What the lambda set on the outermost arrow of a callee's type says about the

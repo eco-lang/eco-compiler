@@ -63,7 +63,7 @@ sameWithOuter name itemsType mapped fused =
                                 reify =
                                     Reify.reifyEncoderWith
                                         (Reads.fromAll (Reads.everything 0) "body" Array.empty)
-                                        (Reads.fromAll (Reads.everything 0) "key" g.registry.reverseMapping)
+                                        (Reads.fromAll (Reads.everything 0) "global" (Registry.globals g.registry))
                             in
                             case ( callsOf "sequence" g, callsOf "unsignedInt8" g ) of
                                 ( [ sequence ], byte :: _ ) ->

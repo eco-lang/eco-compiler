@@ -35,6 +35,8 @@ import subprocess
 import sys
 import time
 
+from small_edits_common import fell_back
+
 # An optimized build keeps caches only when it is asked to (the setting `incremental`), and this gate is about them.
 os.environ["ECO_INCREMENTAL"] = "1"
 
@@ -97,6 +99,8 @@ class Gate:
         m = re.search(r"^STATE (.*)$", log, re.M)
         counts = {k: int(v) for k, v in (p.split("=") for p in m.group(1).split())} if m else None
         data = read(out) if r.returncode == 0 and os.path.exists(out) else None
+        if fell_back(log):
+            return None, counts, "it did not use the stored state file to the end: " + fell_back(log)
         return data, counts, (log.strip().splitlines() or [""])[-1]
 
     def expect(self, name, ref, got, checks):
@@ -129,7 +133,7 @@ class Gate:
 
     def state_file(self, name, cwd):
         # The definitions file, which lies beside it, starts with its name after the entry's header; check-definitions.py tests it.
-        found = [p for p in self.files(cwd) if b"definitions 1" not in read(p)[112:128]]
+        found = [p for p in self.files(cwd) if b"definitions " not in read(p)[112:128]]
         if len(found) != 1:
             self.fail(f"{name}: expected one state file, found {found}")
         return found[0]

@@ -1,7 +1,9 @@
 module Compiler.IR.Typed.TypeTable exposing
     ( Builder, empty, fromIds, intern, internMeta, add, size, collectStrings
     , TypeTable, freeze, reference, refMaybe, encoder
+    , splitAt, collectRowStrings
     , Decoded, decoder, sharedDecoder, decoderWith, refDecoder, decodedTypes
+    , noRows, rowsAfter, typeOfRow, widthOf
     )
 
 {-| Each expression of a typed artifact carries a whole `Can.Type Name`, so the
@@ -57,11 +59,13 @@ the ids in the encoding are those of the rows.
 # Encoding
 
 @docs TypeTable, freeze, reference, refMaybe, encoder
+@docs splitAt, collectRowStrings
 
 
 # Decoding
 
 @docs Decoded, decoder, sharedDecoder, decoderWith, refDecoder, decodedTypes
+@docs noRows, rowsAfter, typeOfRow, widthOf
 
 -}
 
@@ -77,7 +81,9 @@ import Compiler.IR.Typed.SharedType as SharedType
 import Compiler.IR.Typed.TypeIntern as TypeIntern
 import Compiler.IR.Typed.TypeVars as Vars
 import Dict
+import Fast
 import Utils.Bytes.Decode as UBD
+import Utils.Bytes.Direct as Direct
 import Utils.Bytes.Encode as UBE
 
 
@@ -365,50 +371,51 @@ Each distinct type is visited once, however many times it was interned.
 -}
 collectStrings : Builder -> StringTable.Collector -> StringTable.Collector
 collectStrings (Builder r) acc0 =
-    List.foldl
-        (\entry acc ->
-            case entry of
-                EVar n ->
-                    StringTable.add n acc
+    List.foldl collectEntryStrings acc0 r.rev
 
-                EType home name _ ->
-                    acc
-                        |> ModuleName.collectStringsFromCanonical home
-                        |> StringTable.add name
 
-                ERecord fields ext ->
-                    let
-                        withFields : StringTable.Collector
-                        withFields =
-                            List.foldl (\( k, _, _ ) a -> StringTable.add k a) acc fields
-                    in
-                    case ext of
-                        Just e ->
-                            StringTable.add e withFields
+{-| Gives the collector the strings that one row holds.
+-}
+collectEntryStrings : Entry -> StringTable.Collector -> StringTable.Collector
+collectEntryStrings entry acc =
+    case entry of
+        EVar n ->
+            StringTable.add n acc
 
-                        Nothing ->
-                            withFields
+        EType home name _ ->
+            acc
+                |> ModuleName.collectStringsFromCanonical home
+                |> StringTable.add name
 
-                EAlias home name args _ _ ->
-                    List.foldl (\( n, _ ) a -> StringTable.add n a)
-                        (acc
-                            |> ModuleName.collectStringsFromCanonical home
-                            |> StringTable.add name
-                        )
-                        args
+        ERecord fields ext ->
+            let
+                withFields : StringTable.Collector
+                withFields =
+                    List.foldl (\( k, _, _ ) a -> StringTable.add k a) acc fields
+            in
+            case ext of
+                Just e ->
+                    StringTable.add e withFields
 
-                ELambda _ _ _ ->
-                    acc
+                Nothing ->
+                    withFields
 
-                EUnit ->
-                    acc
+        EAlias home name args _ _ ->
+            List.foldl (\( n, _ ) a -> StringTable.add n a)
+                (acc
+                    |> ModuleName.collectStringsFromCanonical home
+                    |> StringTable.add name
+                )
+                args
 
-                ETuple _ _ _ ->
-                    acc
-        )
-        acc0
-        r.rev
+        ELambda _ _ _ ->
+            acc
 
+        EUnit ->
+            acc
+
+        ETuple _ _ _ ->
+            acc
 
 
 -- FROZEN TABLE
@@ -447,6 +454,24 @@ freeze (Builder r) =
         , count = r.count
         , width = widthFor r.count
         }
+
+
+{-| Splits a table in two that are written in different places: the first `count` rows, and those after them. A reference to
+one of the first rows can be written against either part, with the width of that part; the rows of the second part go on
+with the ids where the first ends, and are read with `rowsAfter`.
+-}
+splitAt : Int -> TypeTable -> ( TypeTable, TypeTable )
+splitAt count (TypeTable r) =
+    ( TypeTable { r | entries = List.take count r.entries, count = count, width = widthFor count }
+    , TypeTable { r | entries = List.drop count r.entries, count = r.count - count }
+    )
+
+
+{-| Gives the collector every string that the rows of a table hold, those of the rows it has after `splitAt`.
+-}
+collectRowStrings : TypeTable -> StringTable.Collector -> StringTable.Collector
+collectRowStrings (TypeTable r) acc =
+    List.foldl collectEntryStrings acc r.entries
 
 
 {-| Returns the number of bytes a reference takes in a table of `count` types:
@@ -768,3 +793,280 @@ refDecoder : Decoded id -> BD.Decoder (Can.Type id)
 refDecoder (Decoded arr width) =
     rawRef width |> BD.andThen (resolve arr)
 
+
+
+-- DECODING IN DIRECT STYLE
+
+
+{-| A table without rows.
+-}
+noRows : Decoded id
+noRows =
+    Decoded Array.empty 1
+
+
+{-| Returns the type of a row by its id, for a reference that was read as a number, or `Nothing` if there is no such row.
+-}
+typeOfRow : Decoded id -> Int -> Maybe (Can.Type id)
+typeOfRow (Decoded arr _) id =
+    Array.get id arr
+
+
+{-| Returns the number of bytes of a reference to a row of a table that was read.
+-}
+widthOf : Decoded id -> Int
+widthOf (Decoded _ width) =
+    width
+
+
+{-| A decoder in the direct style of `Fast` for the rows that `encoder` writes, with `toVar`, `onRow` and `st` as `decoderWith` takes them. The rows go on
+after those of `before`, which are the first part of a table that `splitAt` has split; with `noRows` it reads a whole table. The references that are read
+against the result have the width of this part.
+-}
+rowsAfter : (Name -> id) -> (Int -> Can.Type id -> Can.Type id) -> StringTable -> Decoded id -> Fast.Decoder (Decoded id)
+rowsAfter toVar onRow st (Decoded before _) b off =
+    let
+        ( o1, width ) =
+            Fast.unsignedInt8 b off
+
+        ( o2, count ) =
+            Fast.unsignedInt32 Bytes.BE b o1
+    in
+    rowsGo { toVar = toVar, onRow = onRow, strings = st.idxToStr, wide = st.width, width = width } b o2 count before
+
+
+type alias RowReader id =
+    { toVar : Name -> id
+    , onRow : Int -> Can.Type id -> Can.Type id
+    , strings : Array String
+    , wide : Int
+    , width : Int
+    }
+
+
+rowsGo : RowReader id -> Bytes.Bytes -> Int -> Int -> Array (Can.Type id) -> ( Int, Decoded id )
+rowsGo r b off left arr =
+    if left <= 0 || off >= Fast.bad then
+        ( off, Decoded arr r.width )
+
+    else
+        let
+            ( o, t ) =
+                rowAt r arr b off
+        in
+        rowsGo r b o (left - 1) (Array.push (r.onRow (Array.length arr) t) arr)
+
+
+{-| Reads a number of 1, 2 or 4 bytes.
+-}
+numberAt : Int -> Fast.Decoder Int
+numberAt width b off =
+    if width == 1 then
+        Fast.unsignedInt8 b off
+
+    else if width == 2 then
+        Fast.unsignedInt16 Bytes.BE b off
+
+    else
+        Fast.unsignedInt32 Bytes.BE b off
+
+
+stringAt : RowReader id -> Fast.Decoder String
+stringAt r b off =
+    let
+        ( o, i ) =
+            numberAt r.wide b off
+    in
+    case Array.get i r.strings of
+        Just s ->
+            ( o, s )
+
+        Nothing ->
+            ( Fast.bad, "" )
+
+
+varAt : RowReader id -> Fast.Decoder id
+varAt r b off =
+    let
+        ( o, name ) =
+            stringAt r b off
+    in
+    ( o, r.toVar name )
+
+
+{-| Reads a reference to a row before the one that is being read.
+-}
+refAt : RowReader id -> Array (Can.Type id) -> Fast.Decoder (Can.Type id)
+refAt r arr b off =
+    let
+        ( o, i ) =
+            numberAt r.width b off
+    in
+    case Array.get i arr of
+        Just t ->
+            ( o, t )
+
+        Nothing ->
+            ( Fast.bad, Can.TUnit )
+
+
+homeAt : RowReader id -> Fast.Decoder ModuleName.Canonical
+homeAt r b off =
+    let
+        ( o1, author ) =
+            stringAt r b off
+
+        ( o2, project ) =
+            stringAt r b o1
+
+        ( o3, name ) =
+            stringAt r b o2
+    in
+    ( o3, ModuleName.Canonical ( author, project ) name )
+
+
+rowAt : RowReader id -> Array (Can.Type id) -> Fast.Decoder (Can.Type id)
+rowAt r arr b off =
+    let
+        ( o0, tag ) =
+            Fast.unsignedInt8 b off
+    in
+    if o0 >= Fast.bad then
+        ( Fast.bad, Can.TUnit )
+
+    else
+        case tag of
+            0 ->
+                let
+                    ( o1, slot ) =
+                        Direct.uintV b o0
+
+                    ( o2, from ) =
+                        refAt r arr b o1
+
+                    ( o3, to ) =
+                        refAt r arr b o2
+                in
+                ( o3, Can.TLambda (Can.arrowSlotFromInt slot) from to )
+
+            1 ->
+                let
+                    ( o1, var ) =
+                        varAt r b o0
+                in
+                ( o1, Can.TVar var )
+
+            2 ->
+                let
+                    ( o1, home ) =
+                        homeAt r b o0
+
+                    ( o2, name ) =
+                        stringAt r b o1
+
+                    ( o3, count ) =
+                        Fast.unsignedInt32 Bytes.BE b o2
+
+                    ( o4, args ) =
+                        Fast.list count (refAt r arr) b o3
+                in
+                ( o4, Can.TType home name args )
+
+            3 ->
+                let
+                    ( o1, count ) =
+                        Fast.unsignedInt32 Bytes.BE b o0
+
+                    ( o2, fields ) =
+                        fieldsGo r arr b o1 count Dict.empty
+
+                    ( o3, open ) =
+                        Fast.unsignedInt8 b o2
+                in
+                if open == 0 then
+                    ( o3, Can.TRecord fields Nothing )
+
+                else
+                    let
+                        ( o4, var ) =
+                            varAt r b o3
+                    in
+                    ( o4, Can.TRecord fields (Just var) )
+
+            4 ->
+                ( o0, Can.TUnit )
+
+            5 ->
+                let
+                    ( o1, first ) =
+                        refAt r arr b o0
+
+                    ( o2, second ) =
+                        refAt r arr b o1
+
+                    ( o3, more ) =
+                        Fast.unsignedInt8 b o2
+                in
+                if more == 0 then
+                    ( o3, Can.TTuple first second Nothing )
+
+                else
+                    let
+                        ( o4, third ) =
+                            refAt r arr b o3
+                    in
+                    ( o4, Can.TTuple first second (Just third) )
+
+            6 ->
+                let
+                    ( o1, home ) =
+                        homeAt r b o0
+
+                    ( o2, name ) =
+                        stringAt r b o1
+
+                    ( o3, count ) =
+                        Fast.unsignedInt32 Bytes.BE b o2
+
+                    ( o4, args ) =
+                        Fast.list count (Fast.map2 Tuple.pair (varAt r) (refAt r arr)) b o3
+
+                    ( o5, filled ) =
+                        Fast.unsignedInt8 b o4
+
+                    ( o6, body ) =
+                        refAt r arr b o5
+                in
+                ( o6
+                , Can.TAlias home
+                    name
+                    args
+                    (if filled == 1 then
+                        Can.Filled body
+
+                     else
+                        Can.Holey body
+                    )
+                )
+
+            _ ->
+                ( Fast.bad, Can.TUnit )
+
+
+fieldsGo : RowReader id -> Array (Can.Type id) -> Bytes.Bytes -> Int -> Int -> Dict.Dict Name (Can.FieldType id) -> ( Int, Dict.Dict Name (Can.FieldType id) )
+fieldsGo r arr b off left acc =
+    if left <= 0 || off >= Fast.bad then
+        ( off, acc )
+
+    else
+        let
+            ( o1, name ) =
+                stringAt r b off
+
+            ( o2, index ) =
+                Direct.uintV b o1
+
+            ( o3, t ) =
+                refAt r arr b o2
+        in
+        fieldsGo r arr b o3 (left - 1) (Dict.insert name (Can.FieldType index t) acc)

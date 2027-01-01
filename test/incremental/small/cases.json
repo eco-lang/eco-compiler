@@ -391,7 +391,7 @@
         "parts": 2
     },
     "inner-lambda-new": {
-        "why": "Rule 4, fault D. The lambda given to List.map gets a lambda inside it, which goes to W.w.",
+        "why": "Rule 4, fault D. The lambda given to List.map gets a lambda inside it, which goes to W.w. The name of its member needs the place of a lambda of List.foldr, whose body is not decoded.",
         "expect": "skip",
         "edit": [
             [
@@ -400,7 +400,9 @@
                 "        d (n - 1) + List.sum (List.map (\\w -> W.w (\\v -> v + 1) w) (List.range 0 n))\n"
             ]
         ],
-        "parts": 3
+        "parts": 3,
+        "decodesForNames": true,
+        "smoke": true
     },
     "deep-sret-3": {
         "why": "Rule 1, fault E. The caller of a chain of 3 functions that return one another's tuple is edited. The $sret workers must stay.",
@@ -2654,6 +2656,7 @@
         ]
     },
     "buckets-one-half": {
+        "joinsMore": ["author/project:A#0"],
         "why": "A module goes from 257 to 256 specializations and so from two units to one. What changed is all in unit 0. `moved` and `buckets` each find unit 1, and with both left out it is missed (fault 201213).",
         "debug": true,
         "edit": [
@@ -3237,6 +3240,17 @@
         ],
         "smoke": true
     },
+    "first-holder-left-in-file": {
+        "why": "The first function that holds a lambda is one that the edit does not concern. M.apply has two specializations, one for main in the part of A and one for M.run in the part of M, and both hold the lambda in it. The edit of M.step makes the part of M anew. The first to hold the lambda is that of A, which has to be found before the round begins, and the monomorphizer left its node in the state file. A run that does not read it there gives up with nothing-new. Made small from random-30011.",
+        "edit": [
+            [
+                "M.elm",
+                "    max 3\n",
+                "    \\x -> x + 3\n"
+            ]
+        ],
+        "smoke": true
+    },
     "group-closed-two-calls-away": {
         "why": "M.g and M.big are in a cycle of calls after the edit, and only M.far was edited, two calls away. C copied the body of M.g. The type of a name in a recursive group is another than outside it, so C joins by what it reads itself.",
         "expect": "skip",
@@ -3311,6 +3325,794 @@
             ]
         ],
         "debug": true,
+        "smoke": true
+    },
+    "manager-not-reached": {
+        "why": "M is an effect module, with a manager, a kernel function under a name of its own and a constructor under another name; A has an incoming port. The program does not reach the manager, which the compiler would refuse, since it knows only those of its own packages. So M's file holds it and no program does. After the edit M.twice adds one.",
+        "edit": [
+            [
+                "M.elm",
+                "    plus n n\n",
+                "    plus n (n + 1)\n"
+            ]
+        ],
+        "kernelPackage": "eco/compiler",
+        "smoke": true
+    },
+    "form-both-sides-stay-others": {
+        "why": "T becomes a wrapper, so its form changes, and its source changes what A and C copy. D.run uses B.differ at T, and neither part is made from its nodes before the two indexes are compared. With the right compiler D and B join for what is said of T. With two faults planted in the compiler (a step loses a type, and the prediction does not compare what is said of types) they stay others, and only the comparison of every meet in the last round (PartialRun.otherForms) sees the value in two forms.",
+        "edit": [
+            [
+                "T.elm",
+                "    = K Int Int\n",
+                "    = K String\n"
+            ],
+            [
+                "T.elm",
+                "    K n n\n",
+                "    K (String.fromInt n)\n"
+            ],
+            [
+                "T.elm",
+                "    n * 3 + 1\n",
+                "    n * 5 + 2\n"
+            ]
+        ],
+        "expect": "skip",
+        "smoke": true
+    },
+    "form-user-joins-in-round-2": {
+        "why": "As form-both-sides-stay-others, with the use of B.differ in A.main, which joins after round 1. With the same two faults planted the meet is then one of the round's own, and the step that chooses the forms finds it (Steps.representationBeside).",
+        "edit": [
+            [
+                "T.elm",
+                "    = K Int Int\n",
+                "    = K String\n"
+            ],
+            [
+                "T.elm",
+                "    K n n\n",
+                "    K (String.fromInt n)\n"
+            ],
+            [
+                "T.elm",
+                "    n * 3 + 1\n",
+                "    n * 5 + 2\n"
+            ]
+        ],
+        "expect": "skip"
+    },
+    "form-both-sides-join-in-round-2": {
+        "why": "As form-user-joins-in-round-2, and B.differ copies T.size, which the edit changes, so the part of the function joins after round 1 too.",
+        "edit": [
+            [
+                "T.elm",
+                "    = K Int Int\n",
+                "    = K String\n"
+            ],
+            [
+                "T.elm",
+                "    K n n\n",
+                "    K (String.fromInt n)\n"
+            ],
+            [
+                "T.elm",
+                "    n * 3 + 1\n",
+                "    n * 5 + 2\n"
+            ]
+        ],
+        "expect": "skip"
+    },
+    "iface-annotation": {
+        "why": "Only the annotation of B.f changes, from Int to Float. A calls B.f and is not edited, but its literals get another type, so it must be compiled again: a changed interface that is taken for the old one keeps the old A. C is not concerned, and its unit is taken from the cache.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "f : Int -> Int",
+                "f : Float -> Float"
+            ]
+        ],
+        "debug": true,
+        "smoke": true
+    },
+    "iface-field": {
+        "why": "The field n of the alias B.Counter becomes a Float. C.twice has no annotation and is not edited; its type changes, and with it that of the literal in A, which does not import B.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "{ n : Int, name : String }",
+                "{ n : Float, name : String }"
+            ]
+        ],
+        "debug": true
+    },
+    "iface-importer-fails": {
+        "why": "B.f takes a String after the edit. B compiles, and A, which is not edited, does not.",
+        "fails": true,
+        "edit": [
+            [
+                "B.elm",
+                "f : Int -> Int\nf x =\n    x + 1\n",
+                "f : String -> Int\nf x =\n    String.length x\n"
+            ]
+        ],
+        "debug": true,
+        "smoke": true
+    },
+    "holder-read-in-a-round": {
+        "why": "The edit makes the one round of the partial run read a row while global optimization runs: that of the specialization that holds a lambda first. The step runs again with it.",
+        "edit": [
+            [
+                "M.elm",
+                "    max 3\n",
+                "    \\x -> x + 3\n"
+            ]
+        ],
+        "rounds": 1
+    },
+    "row-read-in-a-round": {
+        "smoke": true,
+        "why": "The edit makes the one round of the partial run read a row while global optimization runs: that of the specialization that holds a lambda first. The row has an inline body with closures, which get numbers when it is read. The inliner has given numbers to lambdas that it copied into the body of M.settings by then, and two closures with one number make another row of M.settings.",
+        "edit": [
+            [
+                "M.elm",
+                "    max 3\n",
+                "    \\x -> x + 3\n"
+            ]
+        ],
+        "rounds": 1
+    },
+    "body-read-in-a-round": {
+        "why": "The edit makes the one round of the partial run read the row of a body while the inliner runs: the bodies of B1.f to B6.f are copied into M.help one after the other, and the round begins with the rows of the first ones only. The step that says what the inliner copied needs these rows too.",
+        "edit": [
+            [
+                "M.elm",
+                "help (n - 2) + n\n",
+                "help (n - 2) + B1.f n\n"
+            ]
+        ],
+        "rounds": 1
+    },
+    "room-for-the-closures-of-a-row": {
+        "why": "The program of row-read-in-a-round, whose late row has five closures, with room for five (test.closureRoom). One round is enough.",
+        "edit": [
+            [
+                "M.elm",
+                "    max 3\n",
+                "    \\x -> x + 3\n"
+            ]
+        ],
+        "config": {
+            "test": {
+                "closureRoom": 5
+            }
+        },
+        "rounds": 1
+    },
+    "no-room-for-the-closures-of-a-row": {
+        "why": "The program of row-read-in-a-round, whose late row has five closures, with room for four (test.closureRoom). The round ends, and the second one has the row from its start. Without the question whether there is room two closures get one number.",
+        "edit": [
+            [
+                "M.elm",
+                "    max 3\n",
+                "    \\x -> x + 3\n"
+            ]
+        ],
+        "config": {
+            "test": {
+                "closureRoom": 4
+            }
+        },
+        "rounds": 2
+    },
+    "no-room-at-all-for-closures": {
+        "smoke": true,
+        "why": "The program of row-read-in-a-round with no room for closures of late rows (test.closureRoom 0): the first of them would get the number of a lambda that the inliner copied into M.settings. The round ends, and the second one has the row from its start. Without the question whether there is room M.settings gets another row.",
+        "edit": [
+            [
+                "M.elm",
+                "    max 3\n",
+                "    \\x -> x + 3\n"
+            ]
+        ],
+        "config": {
+            "test": {
+                "closureRoom": 0
+            }
+        },
+        "rounds": 2
+    },
+    "merged-untouched": {
+        "why": "Specs of elm/core/Array merge, and the edit is in another module.",
+        "edit": [
+            [
+                "P.elm",
+                "n + 1",
+                "n + 2"
+            ]
+        ]
+    },
+    "merged-referrer": {
+        "why": "The edit adds a spec that refers to merged ones.",
+        "edit": [
+            [
+                "P.elm",
+                "n + 1",
+                "Array.length (Array.set 7 n (M.big n)) + 2"
+            ]
+        ]
+    },
+    "merged-new": {
+        "why": "The edit demands M.chooseIf at a second type that becomes the first one.",
+        "edit": [
+            [
+                "P.elm",
+                "M.chooseIf n 4",
+                "M.chooseIf n 4 + List.foldl M.chooseIf 0 [ 1, 2 ]"
+            ]
+        ]
+    },
+    "merged-choice": {
+        "why": "Other demands of a spec that is merged.",
+        "edit": [
+            [
+                "P.elm",
+                "List.foldl M.step n [ 3 ]",
+                "List.foldr M.step n [ 3 ] + M.step 1 n"
+            ]
+        ]
+    },
+    "open-untouched": {
+        "why": "Specs whose types get a set from the body of a closure, in a module that the edit does not touch.",
+        "edit": [
+            [
+                "P.elm",
+                "n + 1",
+                "n + 2"
+            ]
+        ]
+    },
+    "open-new-row": {
+        "why": "The edit demands specs whose types name members of closures that stay in the file.",
+        "edit": [
+            [
+                "P.elm",
+                "n + 1",
+                "M.applyTwice M.mkAdder n + List.sum (List.map (\\f -> f 1) (M.both (M.curried n) 4)) + M.applyTwice (\\s -> M.curried s n) 5"
+            ]
+        ]
+    },
+    "ctor-untouched": {
+        "why": "Two specs of a constructor that holds a function merge, in a module that the edit does not touch.",
+        "edit": [
+            [
+                "P.elm",
+                "n + 1",
+                "n + 2"
+            ]
+        ]
+    },
+    "ctor-third": {
+        "why": "The edit demands the constructor for a third function.",
+        "edit": [
+            [
+                "P.elm",
+                "n + 1",
+                "M.run (M.Wrap (\\a -> a - n)) 5"
+            ]
+        ]
+    },
+    "ctor-gone": {
+        "why": "The edit takes away one of three specs of a constructor that merge.",
+        "edit": [
+            [
+                "P.elm",
+                "M.run (M.Wrap (\\a -> a - n)) 5",
+                "n + 1"
+            ]
+        ]
+    },
+    "ctor-referrer": {
+        "why": "The edit adds specs that refer to those that merge.",
+        "edit": [
+            [
+                "P.elm",
+                "n + 1",
+                "M.run (M.two n) 5 + M.run (M.one 2) n"
+            ]
+        ]
+    },
+    "merged-imports": {
+        "why": "The edit adds an import, so every name is made again, and specs merge in modules that it does not touch.",
+        "edit": [
+            [
+                "P.elm",
+                "import M\n",
+                "import Array\nimport M\n"
+            ],
+            [
+                "P.elm",
+                "n + 1",
+                "Array.length (Array.set 7 n (M.big n)) + 2"
+            ]
+        ]
+    },
+    "ctor-imports": {
+        "why": "The edit adds an import, and a custom type that holds a function stays in a section that is copied.",
+        "edit": [
+            [
+                "P.elm",
+                "import M\n",
+                "import Dict\nimport M\n"
+            ],
+            [
+                "P.elm",
+                "n + 1",
+                "Dict.size (Dict.fromList [ ( n, M.one n ) ]) + M.run (M.two n) 5"
+            ]
+        ]
+    },
+    "bucket-up-seed7": {
+        "why": "With the work loop in another order (test.shuffleSolver): Rule 5, fault F. The live specs of B go from 256 to 257, so the number of its units changes.",
+        "edit": [
+            [
+                "U.elm",
+                "    String.fromInt (List.foldl (\\f acc -> acc + f n 1) 0 [ B.f0, B.f1, B.f2, B.f3, B.f4, B.f5, B.f6, B.f7, B.f8, B.f9, B.f10, B.f11, B.f12, B.f13, B.f14, B.f15, B.f16, B.f17, B.f18, B.f19, B.f20, B.f21, B.f22, B.f23, B.f24, B.f25, B.f26, B.f27, B.f28, B.f29, B.f30, B.f31, B.f32, B.f33, B.f34, B.f35, B.f36, B.f37, B.f38, B.f39, B.f40, B.f41, B.f42, B.f43, B.f44, B.f45, B.f46, B.f47, B.f48, B.f49, B.f50, B.f51, B.f52, B.f53, B.f54, B.f55, B.f56, B.f57, B.f58, B.f59, B.f60, B.f61, B.f62, B.f63, B.f64, B.f65, B.f66, B.f67, B.f68, B.f69, B.f70, B.f71, B.f72, B.f73, B.f74, B.f75, B.f76, B.f77, B.f78, B.f79, B.f80, B.f81, B.f82, B.f83, B.f84, B.f85, B.f86, B.f87, B.f88, B.f89, B.f90, B.f91, B.f92, B.f93, B.f94, B.f95, B.f96, B.f97, B.f98, B.f99, B.f100, B.f101, B.f102, B.f103, B.f104, B.f105, B.f106, B.f107, B.f108, B.f109, B.f110, B.f111, B.f112, B.f113, B.f114, B.f115, B.f116, B.f117, B.f118, B.f119, B.f120, B.f121, B.f122, B.f123, B.f124, B.f125, B.f126, B.f127, B.f128, B.f129, B.f130, B.f131, B.f132, B.f133, B.f134, B.f135, B.f136, B.f137, B.f138, B.f139, B.f140, B.f141, B.f142, B.f143, B.f144, B.f145, B.f146, B.f147, B.f148, B.f149, B.f150, B.f151, B.f152, B.f153, B.f154, B.f155, B.f156, B.f157, B.f158, B.f159, B.f160, B.f161, B.f162, B.f163, B.f164, B.f165, B.f166, B.f167, B.f168, B.f169, B.f170, B.f171, B.f172, B.f173, B.f174, B.f175, B.f176, B.f177, B.f178, B.f179, B.f180, B.f181, B.f182, B.f183, B.f184, B.f185, B.f186, B.f187, B.f188, B.f189, B.f190, B.f191, B.f192, B.f193, B.f194, B.f195, B.f196, B.f197, B.f198, B.f199, B.f200, B.f201, B.f202, B.f203, B.f204, B.f205, B.f206, B.f207, B.f208, B.f209, B.f210, B.f211, B.f212, B.f213, B.f214, B.f215, B.f216, B.f217, B.f218, B.f219, B.f220, B.f221, B.f222, B.f223, B.f224, B.f225, B.f226, B.f227, B.f228, B.f229, B.f230, B.f231, B.f232, B.f233, B.f234, B.f235, B.f236, B.f237, B.f238, B.f239, B.f240, B.f241, B.f242, B.f243, B.f244, B.f245, B.f246, B.f247, B.f248, B.f249, B.f250, B.f251, B.f252, B.f253, B.f254, B.f255 ])\n",
+                "    String.fromInt (List.foldl (\\f acc -> acc + f n 1) 0 [ B.f0, B.f1, B.f2, B.f3, B.f4, B.f5, B.f6, B.f7, B.f8, B.f9, B.f10, B.f11, B.f12, B.f13, B.f14, B.f15, B.f16, B.f17, B.f18, B.f19, B.f20, B.f21, B.f22, B.f23, B.f24, B.f25, B.f26, B.f27, B.f28, B.f29, B.f30, B.f31, B.f32, B.f33, B.f34, B.f35, B.f36, B.f37, B.f38, B.f39, B.f40, B.f41, B.f42, B.f43, B.f44, B.f45, B.f46, B.f47, B.f48, B.f49, B.f50, B.f51, B.f52, B.f53, B.f54, B.f55, B.f56, B.f57, B.f58, B.f59, B.f60, B.f61, B.f62, B.f63, B.f64, B.f65, B.f66, B.f67, B.f68, B.f69, B.f70, B.f71, B.f72, B.f73, B.f74, B.f75, B.f76, B.f77, B.f78, B.f79, B.f80, B.f81, B.f82, B.f83, B.f84, B.f85, B.f86, B.f87, B.f88, B.f89, B.f90, B.f91, B.f92, B.f93, B.f94, B.f95, B.f96, B.f97, B.f98, B.f99, B.f100, B.f101, B.f102, B.f103, B.f104, B.f105, B.f106, B.f107, B.f108, B.f109, B.f110, B.f111, B.f112, B.f113, B.f114, B.f115, B.f116, B.f117, B.f118, B.f119, B.f120, B.f121, B.f122, B.f123, B.f124, B.f125, B.f126, B.f127, B.f128, B.f129, B.f130, B.f131, B.f132, B.f133, B.f134, B.f135, B.f136, B.f137, B.f138, B.f139, B.f140, B.f141, B.f142, B.f143, B.f144, B.f145, B.f146, B.f147, B.f148, B.f149, B.f150, B.f151, B.f152, B.f153, B.f154, B.f155, B.f156, B.f157, B.f158, B.f159, B.f160, B.f161, B.f162, B.f163, B.f164, B.f165, B.f166, B.f167, B.f168, B.f169, B.f170, B.f171, B.f172, B.f173, B.f174, B.f175, B.f176, B.f177, B.f178, B.f179, B.f180, B.f181, B.f182, B.f183, B.f184, B.f185, B.f186, B.f187, B.f188, B.f189, B.f190, B.f191, B.f192, B.f193, B.f194, B.f195, B.f196, B.f197, B.f198, B.f199, B.f200, B.f201, B.f202, B.f203, B.f204, B.f205, B.f206, B.f207, B.f208, B.f209, B.f210, B.f211, B.f212, B.f213, B.f214, B.f215, B.f216, B.f217, B.f218, B.f219, B.f220, B.f221, B.f222, B.f223, B.f224, B.f225, B.f226, B.f227, B.f228, B.f229, B.f230, B.f231, B.f232, B.f233, B.f234, B.f235, B.f236, B.f237, B.f238, B.f239, B.f240, B.f241, B.f242, B.f243, B.f244, B.f245, B.f246, B.f247, B.f248, B.f249, B.f250, B.f251, B.f252, B.f253, B.f254, B.f255, B.f256 ])\n"
+            ]
+        ],
+        "config": {
+            "test": {
+                "shuffleSolver": true,
+                "shuffle": 7
+            }
+        }
+    },
+    "bucket-up-seed1001": {
+        "why": "With the work loop in another order (test.shuffleSolver): Rule 5, fault F. The live specs of B go from 256 to 257, so the number of its units changes.",
+        "edit": [
+            [
+                "U.elm",
+                "    String.fromInt (List.foldl (\\f acc -> acc + f n 1) 0 [ B.f0, B.f1, B.f2, B.f3, B.f4, B.f5, B.f6, B.f7, B.f8, B.f9, B.f10, B.f11, B.f12, B.f13, B.f14, B.f15, B.f16, B.f17, B.f18, B.f19, B.f20, B.f21, B.f22, B.f23, B.f24, B.f25, B.f26, B.f27, B.f28, B.f29, B.f30, B.f31, B.f32, B.f33, B.f34, B.f35, B.f36, B.f37, B.f38, B.f39, B.f40, B.f41, B.f42, B.f43, B.f44, B.f45, B.f46, B.f47, B.f48, B.f49, B.f50, B.f51, B.f52, B.f53, B.f54, B.f55, B.f56, B.f57, B.f58, B.f59, B.f60, B.f61, B.f62, B.f63, B.f64, B.f65, B.f66, B.f67, B.f68, B.f69, B.f70, B.f71, B.f72, B.f73, B.f74, B.f75, B.f76, B.f77, B.f78, B.f79, B.f80, B.f81, B.f82, B.f83, B.f84, B.f85, B.f86, B.f87, B.f88, B.f89, B.f90, B.f91, B.f92, B.f93, B.f94, B.f95, B.f96, B.f97, B.f98, B.f99, B.f100, B.f101, B.f102, B.f103, B.f104, B.f105, B.f106, B.f107, B.f108, B.f109, B.f110, B.f111, B.f112, B.f113, B.f114, B.f115, B.f116, B.f117, B.f118, B.f119, B.f120, B.f121, B.f122, B.f123, B.f124, B.f125, B.f126, B.f127, B.f128, B.f129, B.f130, B.f131, B.f132, B.f133, B.f134, B.f135, B.f136, B.f137, B.f138, B.f139, B.f140, B.f141, B.f142, B.f143, B.f144, B.f145, B.f146, B.f147, B.f148, B.f149, B.f150, B.f151, B.f152, B.f153, B.f154, B.f155, B.f156, B.f157, B.f158, B.f159, B.f160, B.f161, B.f162, B.f163, B.f164, B.f165, B.f166, B.f167, B.f168, B.f169, B.f170, B.f171, B.f172, B.f173, B.f174, B.f175, B.f176, B.f177, B.f178, B.f179, B.f180, B.f181, B.f182, B.f183, B.f184, B.f185, B.f186, B.f187, B.f188, B.f189, B.f190, B.f191, B.f192, B.f193, B.f194, B.f195, B.f196, B.f197, B.f198, B.f199, B.f200, B.f201, B.f202, B.f203, B.f204, B.f205, B.f206, B.f207, B.f208, B.f209, B.f210, B.f211, B.f212, B.f213, B.f214, B.f215, B.f216, B.f217, B.f218, B.f219, B.f220, B.f221, B.f222, B.f223, B.f224, B.f225, B.f226, B.f227, B.f228, B.f229, B.f230, B.f231, B.f232, B.f233, B.f234, B.f235, B.f236, B.f237, B.f238, B.f239, B.f240, B.f241, B.f242, B.f243, B.f244, B.f245, B.f246, B.f247, B.f248, B.f249, B.f250, B.f251, B.f252, B.f253, B.f254, B.f255 ])\n",
+                "    String.fromInt (List.foldl (\\f acc -> acc + f n 1) 0 [ B.f0, B.f1, B.f2, B.f3, B.f4, B.f5, B.f6, B.f7, B.f8, B.f9, B.f10, B.f11, B.f12, B.f13, B.f14, B.f15, B.f16, B.f17, B.f18, B.f19, B.f20, B.f21, B.f22, B.f23, B.f24, B.f25, B.f26, B.f27, B.f28, B.f29, B.f30, B.f31, B.f32, B.f33, B.f34, B.f35, B.f36, B.f37, B.f38, B.f39, B.f40, B.f41, B.f42, B.f43, B.f44, B.f45, B.f46, B.f47, B.f48, B.f49, B.f50, B.f51, B.f52, B.f53, B.f54, B.f55, B.f56, B.f57, B.f58, B.f59, B.f60, B.f61, B.f62, B.f63, B.f64, B.f65, B.f66, B.f67, B.f68, B.f69, B.f70, B.f71, B.f72, B.f73, B.f74, B.f75, B.f76, B.f77, B.f78, B.f79, B.f80, B.f81, B.f82, B.f83, B.f84, B.f85, B.f86, B.f87, B.f88, B.f89, B.f90, B.f91, B.f92, B.f93, B.f94, B.f95, B.f96, B.f97, B.f98, B.f99, B.f100, B.f101, B.f102, B.f103, B.f104, B.f105, B.f106, B.f107, B.f108, B.f109, B.f110, B.f111, B.f112, B.f113, B.f114, B.f115, B.f116, B.f117, B.f118, B.f119, B.f120, B.f121, B.f122, B.f123, B.f124, B.f125, B.f126, B.f127, B.f128, B.f129, B.f130, B.f131, B.f132, B.f133, B.f134, B.f135, B.f136, B.f137, B.f138, B.f139, B.f140, B.f141, B.f142, B.f143, B.f144, B.f145, B.f146, B.f147, B.f148, B.f149, B.f150, B.f151, B.f152, B.f153, B.f154, B.f155, B.f156, B.f157, B.f158, B.f159, B.f160, B.f161, B.f162, B.f163, B.f164, B.f165, B.f166, B.f167, B.f168, B.f169, B.f170, B.f171, B.f172, B.f173, B.f174, B.f175, B.f176, B.f177, B.f178, B.f179, B.f180, B.f181, B.f182, B.f183, B.f184, B.f185, B.f186, B.f187, B.f188, B.f189, B.f190, B.f191, B.f192, B.f193, B.f194, B.f195, B.f196, B.f197, B.f198, B.f199, B.f200, B.f201, B.f202, B.f203, B.f204, B.f205, B.f206, B.f207, B.f208, B.f209, B.f210, B.f211, B.f212, B.f213, B.f214, B.f215, B.f216, B.f217, B.f218, B.f219, B.f220, B.f221, B.f222, B.f223, B.f224, B.f225, B.f226, B.f227, B.f228, B.f229, B.f230, B.f231, B.f232, B.f233, B.f234, B.f235, B.f236, B.f237, B.f238, B.f239, B.f240, B.f241, B.f242, B.f243, B.f244, B.f245, B.f246, B.f247, B.f248, B.f249, B.f250, B.f251, B.f252, B.f253, B.f254, B.f255, B.f256 ])\n"
+            ]
+        ],
+        "config": {
+            "test": {
+                "shuffleSolver": true,
+                "shuffle": 1001
+            }
+        }
+    },
+    "gone-revive-seed7": {
+        "why": "With the work loop in another order (test.shuffleSolver): Rule 3. A function that was copied everywhere and dropped is used as a value too, so it is live again.",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + E.e n\n",
+                "        d (n - 1) + List.sum (List.map E.e (List.reverse [ n, 2 ]))\n"
+            ]
+        ],
+        "config": {
+            "test": {
+                "shuffleSolver": true,
+                "shuffle": 7
+            }
+        }
+    },
+    "gone-revive-seed1001": {
+        "why": "With the work loop in another order (test.shuffleSolver): Rule 3. A function that was copied everywhere and dropped is used as a value too, so it is live again.",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + E.e n\n",
+                "        d (n - 1) + List.sum (List.map E.e (List.reverse [ n, 2 ]))\n"
+            ]
+        ],
+        "config": {
+            "test": {
+                "shuffleSolver": true,
+                "shuffle": 1001
+            }
+        }
+    },
+    "cycle-over-three-modules-seed7": {
+        "why": "With the work loop in another order (test.shuffleSolver): K.fix calls B.go through a function value, and B.go calls it back. D has what goes round, a pair. After the edit B.go calls back twice and joins the pairs.",
+        "edit": [
+            [
+                "B.elm",
+                "    if D.un (D.mk x) < 1 then\n        D.mk 2\n\n    else\n        rec (x // 2)\n",
+                "    case x of\n        0 ->\n            D.mk 0\n\n        1 ->\n            D.mk 1\n\n        _ ->\n            D.join (rec (x - 1)) (rec (x - 2))\n"
+            ]
+        ],
+        "debug": true,
+        "config": {
+            "test": {
+                "shuffleSolver": true,
+                "shuffle": 7
+            }
+        }
+    },
+    "cycle-over-three-modules-seed1001": {
+        "why": "With the work loop in another order (test.shuffleSolver): K.fix calls B.go through a function value, and B.go calls it back. D has what goes round, a pair. After the edit B.go calls back twice and joins the pairs.",
+        "edit": [
+            [
+                "B.elm",
+                "    if D.un (D.mk x) < 1 then\n        D.mk 2\n\n    else\n        rec (x // 2)\n",
+                "    case x of\n        0 ->\n            D.mk 0\n\n        1 ->\n            D.mk 1\n\n        _ ->\n            D.join (rec (x - 1)) (rec (x - 2))\n"
+            ]
+        ],
+        "debug": true,
+        "config": {
+            "test": {
+                "shuffleSolver": true,
+                "shuffle": 1001
+            }
+        }
+    },
+    "import-moves-dead-then-body-seed7": {
+        "why": "With the work loop in another order (test.shuffleSolver): As import-moves-dead, and then the body of Lib.twice changes. Its specialization for P.f was moved to the part of P by the import, and A has inlined it. The second edit must find A through the specialization in its new part.",
+        "debug": true,
+        "edit": [
+            [
+                "P.elm",
+                "module P exposing (..)\n\n",
+                "module P exposing (..)\n\nimport Lib\n\n"
+            ]
+        ],
+        "then": [
+            [
+                [
+                    "Lib.elm",
+                    "    f n n\n",
+                    "    f n (n + 1)\n"
+                ]
+            ]
+        ],
+        "sameOutput": true,
+        "config": {
+            "test": {
+                "shuffleSolver": true,
+                "shuffle": 7
+            }
+        }
+    },
+    "import-moves-dead-then-body-seed1001": {
+        "why": "With the work loop in another order (test.shuffleSolver): As import-moves-dead, and then the body of Lib.twice changes. Its specialization for P.f was moved to the part of P by the import, and A has inlined it. The second edit must find A through the specialization in its new part.",
+        "debug": true,
+        "edit": [
+            [
+                "P.elm",
+                "module P exposing (..)\n\n",
+                "module P exposing (..)\n\nimport Lib\n\n"
+            ]
+        ],
+        "then": [
+            [
+                [
+                    "Lib.elm",
+                    "    f n n\n",
+                    "    f n (n + 1)\n"
+                ]
+            ]
+        ],
+        "sameOutput": true,
+        "config": {
+            "test": {
+                "shuffleSolver": true,
+                "shuffle": 1001
+            }
+        }
+    },
+    "rec-user": {
+        "why": "A module that is edited uses a function of another module at five more types. That one is on a circle, which goes through functions without a type variable, and only in the state file.",
+        "edit": [
+            [
+                "Use.elm",
+                "    Circle.down n 1\n",
+                "    Circle.down n 1 + Circle.down n \"a\" + Circle.down n [ \"b\" ] + Circle.down n ( 1, \"c\" ) + Circle.down n { f = 1 } + Circle.down n (Just 1)\n"
+            ]
+        ]
+    },
+    "rec-circle": {
+        "why": "A function on the circle is edited, in a module that others use at six types.",
+        "edit": [
+            [
+                "Circle.elm",
+                "    down (n - 1) [ n ]\n",
+                "    down (n - 1) [ [ n ] ]\n"
+            ]
+        ]
+    },
+    "rec-endless": {
+        "why": "The edit closes a circle on which a type grows. The functions that lead back to it, and the module that enters it, are not edited.",
+        "edit": [
+            [
+                "Circle.elm",
+                "        pass (n - 1) x + plain (n - 2)\n",
+                "        pass (n - 1) [ x ] + plain (n - 2)\n"
+            ]
+        ],
+        "fails": true
+    },
+    "rec-endless-reached": {
+        "why": "The edit makes a circle on which a type grows reachable. It is in a module that is not edited.",
+        "edit": [
+            [
+                "Use.elm",
+                "    n + 1\n",
+                "    Circle.down n 1\n"
+            ]
+        ],
+        "fails": true
+    },
+    "rec-user-twice": {
+        "why": "A module that is edited uses a function of another module at five more types. That one is on a circle, which goes through functions without a type variable, and only in the state file. The check is answered twice (test.loopCheck 4096).",
+        "edit": [
+            [
+                "Use.elm",
+                "    Circle.down n 1\n",
+                "    Circle.down n 1 + Circle.down n \"a\" + Circle.down n [ \"b\" ] + Circle.down n ( 1, \"c\" ) + Circle.down n { f = 1 } + Circle.down n (Just 1)\n"
+            ]
+        ],
+        "config": {
+            "test": {
+                "loopCheck": 4096
+            }
+        }
+    },
+    "rec-circle-twice": {
+        "why": "A function on the circle is edited, in a module that others use at six types. The check is answered twice (test.loopCheck 4096).",
+        "edit": [
+            [
+                "Circle.elm",
+                "    down (n - 1) [ n ]\n",
+                "    down (n - 1) [ [ n ] ]\n"
+            ]
+        ],
+        "config": {
+            "test": {
+                "loopCheck": 4096
+            }
+        }
+    },
+    "rec-endless-twice": {
+        "why": "The edit closes a circle on which a type grows. The functions that lead back to it, and the module that enters it, are not edited. The check is answered twice (test.loopCheck 4096).",
+        "edit": [
+            [
+                "Circle.elm",
+                "        pass (n - 1) x + plain (n - 2)\n",
+                "        pass (n - 1) [ x ] + plain (n - 2)\n"
+            ]
+        ],
+        "fails": true,
+        "config": {
+            "test": {
+                "loopCheck": 4096
+            }
+        }
+    },
+    "rec-endless-reached-twice": {
+        "why": "The edit makes a circle on which a type grows reachable. It is in a module that is not edited. The check is answered twice (test.loopCheck 4096).",
+        "edit": [
+            [
+                "Use.elm",
+                "    n + 1\n",
+                "    Circle.down n 1\n"
+            ]
+        ],
+        "fails": true,
+        "config": {
+            "test": {
+                "loopCheck": 4096
+            }
+        }
+    },
+    "direct-call-found-late": {
+        "why": "Near.run calls its argument, and only Use says that this is Far.grow. No node of Near names Far.grow before global optimization makes the call a direct one, and its type is still in the state file then (MONO_073). It takes one round.",
+        "expect": "skip",
+        "edit": [
+            [
+                "Near.elm",
+                "f n 1 + 1",
+                "f n 1 + 2"
+            ]
+        ],
+        "rounds": 1
+    },
+    "encoder-of-another-names-a-third": {
+        "why": "Use encodes with Other.encoder, and code generation writes the body of that function into Use. Only this body names Third.mark, whose type is still in the state file then (MONO_073). No node of the round names it, so nothing can file it ahead. It takes one round.",
+        "expect": "skip",
+        "edit": [
+            [
+                "Use.elm",
+                ") + 1",
+                ") + 2"
+            ]
+        ],
+        "rounds": 1
+    },
+    "wrapper-map": {
+        "why": "As map-new-type, and the record has a field of a type that only wraps another. The type of the accessor is filed in the middle of a round, after that type was erased in the types of the graph.",
+        "main": "P.elm",
+        "edit": [
+            [
+                "A.elm",
+                "    List.map fromChars (List.reverse items)",
+                "    List.map fromChars (List.map String.fromInt (List.map String.length items))"
+            ]
+        ],
+        "expect": "skip",
+        "rounds": 2
+    },
+    "wrapper-one-round": {
+        "why": "The edit changes a function that is given an accessor of another module, at a record with a field of a type that only wraps another. Nothing else of the program changes, so the build has one round. The call is a direct one only if the type of the accessor, which is filed in the middle of that round, is erased as the types of the graph are.",
+        "main": "P.elm",
+        "edit": [
+            [
+                "A.elm",
+                "            f a :: f b :: f a :: f b :: done",
+                "            f a :: f b :: f a :: f b :: f a :: done"
+            ]
+        ],
+        "smoke": true,
+        "expect": "skip",
+        "rounds": 1
+    },
+    "wrapper-of-code-generation": {
+        "why": "As encoder-of-another-names-a-third, and Third.mark takes a value of a type that only wraps an Int. Code generation alone asks for the type of Third.mark, after the steps of the round have run, and the type must be erased as those that the graph had before. It takes one round.",
+        "expect": "skip",
+        "edit": [
+            [
+                "Use.elm",
+                ") + 1",
+                ") + 2"
+            ]
+        ],
+        "rounds": 1
+    },
+    "wrapper-in-a-copied-body": {
+        "why": "Use.start gets the bodies of Mid.twice and, in it, of Lib.size. These name a type that only wraps a String. What a part says of the types in a copied body is read from the node in the state file when the wrappers of the round are erased already, and is said of the types as they were before that. It takes one round.",
+        "expect": "skip",
+        "edit": [
+            [
+                "Use.elm",
+                "n + 1",
+                "n + 2"
+            ]
+        ],
+        "rounds": 1
+    },
+    "map-accessor": {
+        "main": "P.elm",
+        "why": "An accessor is the function of List.map in one module, and the edit changes the functions of List.map in another.",
+        "edit": [
+            [
+                "A.elm",
+                "fromChars =\n    plain",
+                "fromChars =\n    plain << normalize"
+            ]
+        ]
+    },
+    "map-new-type": {
+        "why": "The edit adds a List.map at a type that the program did not have, so the part of List is made again with the List.map of two accessors in it.",
+        "main": "P.elm",
+        "edit": [
+            [
+                "A.elm",
+                "    List.map fromChars (List.reverse items)",
+                "    List.map fromChars (List.map String.fromInt (List.map String.length items))"
+            ]
+        ]
+    },
+    "map-new-accessor": {
+        "why": "The edit adds a List.map of an accessor that the program has for another record only.",
+        "main": "P.elm",
+        "edit": [
+            [
+                "A.elm",
+                "    List.map fromChars (List.reverse items)",
+                "    List.map .name (List.map (\\s -> { name = s, other = 1.5 }) items)"
+            ]
+        ]
+    },
+    "map-same-accessor": {
+        "why": "The edit adds a List.map of an accessor at the record that another module has.",
+        "main": "P.elm",
+        "edit": [
+            [
+                "A.elm",
+                "    List.map fromChars (List.reverse items)",
+                "    List.map .name (List.indexedMap (\\i s -> { name = s, index = i }) items)"
+            ]
+        ]
+    },
+    "expanded-past-prediction": {
+        "why": "The edit changes a function that calls one of another module, which has more parameters after eta expansion than the pass predicts. The body of the other module is not decoded, and the number that the solver is told of has to be the real one.",
+        "main": "P.elm",
+        "edit": [
+            [
+                "A.elm",
+                "State.andThen (\\x -> Copy.copy x n)",
+                "State.andThen (\\x -> Copy.copy x (n + 1))"
+            ]
+        ],
+        "expect": "skip"
+    },
+    "annotations-of-called-globals": {
+        "why": "a definition calls a function that it gets, and the compiler calls the one global that it can be. The record of the definition has the annotation of that global, in the numbering of the definition (a `target` fact), and the definitions file keeps it for a module that is not decoded",
+        "edit": [
+            [
+                "A.elm",
+                "\"first\"",
+                "\"second\""
+            ]
+        ],
+        "then": [
+            [
+                [
+                    "Given.elm",
+                    "twice : a -> List a\ntwice x =\n    [ x, x ]",
+                    "twice : Int -> List Int\ntwice x =\n    [ x, x, x ]"
+                ]
+            ],
+            [
+                [
+                    "Given.elm",
+                    "pair : a -> b -> ( a, b )",
+                    "pair : b -> a -> ( b, a )"
+                ]
+            ],
+            [
+                [
+                    "Apply.elm",
+                    "one f x =\n    f x",
+                    "one f x =\n    let\n        y =\n            x\n    in\n    f y"
+                ]
+            ],
+            [
+                [
+                    "A.elm",
+                    "\"second\"",
+                    "\"third\""
+                ]
+            ]
+        ]
+    },
+    "eta-off-hashed-seed-gone": {
+        "why": "`hashed-seed-gone` without `inline.etaExpand`: the pass predicts no number of parameters then, so the build has to decode every body. A definition of a package is called whose module is not decoded.",
+        "edit": [
+            [
+                "X.elm",
+                "        [ Hash.hashed (G.g pr n), Hash.hashed (G.g pr (n + 1)) ]\n",
+                "        let\n            p =\n                G.g pr n\n        in\n        List.map Hash.hashed (List.reverse [ p, p ])\n"
+            ]
+        ],
+        "parts": 5,
+        "config": {
+            "inline": {
+                "etaExpand": false
+            }
+        },
+        "smoke": true
+    },
+    "eta-off-hole1": {
+        "why": "`hole1` without `inline.etaExpand`: the pass predicts no number of parameters then, so the build has to decode every body. The same for a definition of the program.",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text\n",
+                "    P.text << normalize\n\n\nnormalize : String -> String\nnormalize s =\n    keep s\n\n\nkeep : String -> String\nkeep s =\n    s ++ \"\"\n"
+            ]
+        ],
+        "parts": 4,
+        "config": {
+            "inline": {
+                "etaExpand": false
+            }
+        },
         "smoke": true
     }
 }

@@ -98,11 +98,11 @@ specSymbol global suffix =
 
 {-| Returns the legacy symbol of the specialization `specId`: `specSymbol` with
 the SpecId as the suffix. An id missing from the registry crashes
-(`Registry.keyOf`).
+(`Registry.globalOf`).
 -}
 legacySpecSymbol : SpecializationRegistry -> SpecId -> String
 legacySpecSymbol registry specId =
-    specSymbol (Tuple.first (Registry.keyOf specId registry)) specId
+    specSymbol (Registry.globalOf specId registry) specId
 
 
 {-| Returns the symbol of the specialization `specId`: `registry.symbols` at
@@ -127,13 +127,13 @@ SpecId that has none because its entry was cleared.
 -}
 symbolsOf : SpecializationRegistry -> Array (Maybe String)
 symbolsOf registry =
-    Array.initialize (max (Array.length registry.symbols) (Array.length registry.reverseMapping))
+    Array.initialize (max (Array.length registry.symbols) (Registry.size registry))
         (\specId ->
-            case ( Array.get specId registry.symbols, Registry.lookupSpecKey specId registry ) of
-                ( Just "", Nothing ) ->
+            case ( Array.get specId registry.symbols, Registry.has specId registry ) of
+                ( Just "", False ) ->
                     Nothing
 
-                ( Nothing, Nothing ) ->
+                ( Nothing, False ) ->
                     Nothing
 
                 _ ->
@@ -542,25 +542,24 @@ assignSpecSymbols naming c0 keys isLive registry =
                 keys
 
         ( registry1, clashes ) =
-            setSpecSymbols naming.fullMember keys hashes registry
+            setSpecSymbols naming.fullMember (\i -> Array.get i keys |> Maybe.andThen identity |> Maybe.map Tuple.first) keys hashes registry
     in
     ( registry1, c1, clashes )
 
 
 {-| Returns the registry with the symbols of the specs in `hashes`, which has the
-`hashSpecKey` of each, and how many symbols more than one of them would get. `keys` has the
-global and the type of each spec. The other arguments are those of `assignSpecSymbols`.
+`hashSpecKey` of each, and how many symbols more than one of them would get. `globalAt` gives the
+global of each spec, and `keys` has the global and the type of each that shares its hash with another one. The other arguments are those of `assignSpecSymbols`.
 -}
-setSpecSymbols : (Int -> String) -> Array (Maybe ( Global, MonoType )) -> List ( Int, Int ) -> SpecializationRegistry -> ( SpecializationRegistry, Int )
-setSpecSymbols fullMember keys hashes registry =
+setSpecSymbols : (Int -> String) -> (Int -> Maybe Global) -> Array (Maybe ( Global, MonoType )) -> List ( Int, Int ) -> SpecializationRegistry -> ( SpecializationRegistry, Int )
+setSpecSymbols fullMember globalAt keys hashes registry =
     let
         hashed : List ( ( Int, Int ), String )
         hashed =
             List.filterMap
                 (\( i, h ) ->
-                    Array.get i keys
-                        |> Maybe.andThen identity
-                        |> Maybe.map (\( global, _ ) -> ( ( i, h ), specSymbol global h ))
+                    globalAt i
+                        |> Maybe.map (\global -> ( ( i, h ), specSymbol global h ))
                 )
                 hashes
 

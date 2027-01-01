@@ -77,6 +77,23 @@ suite =
             , test "an empty file decodes to the default" <|
                 \_ -> decode "{}" |> Expect.equal Config.default
             ]
+        , describe "names.bodiesOnDemand"
+            [ test "unset in both modes, and read from the file, with no effect on the hash" <|
+                \_ ->
+                    let
+                        read : String -> ( Maybe Bool, Bool )
+                        read text =
+                            let
+                                cfg =
+                                    decode text
+                            in
+                            ( cfg.names.bodiesOnDemand, Config.hash cfg == Config.hash Config.default )
+                    in
+                    ( ( Config.default.names.bodiesOnDemand, Config.devDefaults.names.bodiesOnDemand )
+                    , List.map read [ """{ "names": {} }""", """{ "names": { "bodiesOnDemand": true } }""", """{ "names": { "bodiesOnDemand": false } }""" ]
+                    )
+                        |> Expect.equal ( ( Nothing, Nothing ), [ ( Nothing, True ), ( Just True, True ), ( Just False, True ) ] )
+            ]
         , describe "stringTemplates"
             [ test "set on with spans on: on, and the default's hash" <|
                 \_ ->

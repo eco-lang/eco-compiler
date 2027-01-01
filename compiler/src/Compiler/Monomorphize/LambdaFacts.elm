@@ -1,4 +1,4 @@
-module Compiler.Monomorphize.LambdaFacts exposing (homeType, isExact, markComplete, markCompleteWith, widenResult, bodyOf)
+module Compiler.Monomorphize.LambdaFacts exposing (homeType, renumbered, isExact, markComplete, markCompleteWith, widenResult, bodyOf)
 
 {-| A specialization is one definition at one type, and its key has the lambda sets in that type. A
 lambda in it has a member, whose key has the type without the sets and the sets of the values the
@@ -9,7 +9,7 @@ from.
 This module says what there is in a specialization's type that a user of it can choose.
 `Compiler.MonoOpt.LambdaHomeRun` decides from it for which lambdas there can be only one.
 
-@docs homeType, isExact, markComplete, markCompleteWith, widenResult, bodyOf
+@docs homeType, renumbered, isExact, markComplete, markCompleteWith, widenResult, bodyOf
 
 -}
 
@@ -48,6 +48,37 @@ homeType signatures { arity, declared } tipe =
 
     else
         Just (Mono.Parts (addDeclared parts (Maybe.withDefault [] (Maybe.map FixedPrefix.parts declared))))
+
+
+{-| Returns the parts with their type variables numbered by the parts that they are in: the variables that are in the same
+parts are in an order that is not stable, but one can stand for the other.
+-}
+renumbered : List Mono.TypePart -> List { arrow : Bool, declaredArrow : Bool, vars : List Int }
+renumbered parts =
+    let
+        places : Dict Int (List Int)
+        places =
+            List.foldl
+                (\part ( i, acc ) -> ( i + 1, Set.foldl (\v -> Dict.update v (\old -> Just (i :: Maybe.withDefault [] old))) acc part.vars ))
+                ( 0, Dict.empty )
+                parts
+                |> Tuple.second
+
+        numbers : Dict Int Int
+        numbers =
+            Dict.toList places
+                |> List.sortBy Tuple.second
+                |> List.indexedMap (\i ( v, _ ) -> ( v, i ))
+                |> Dict.fromList
+    in
+    List.map
+        (\part ->
+            { arrow = part.arrow
+            , declaredArrow = part.declaredArrow
+            , vars = Set.toList part.vars |> List.filterMap (\v -> Dict.get v numbers) |> List.sort
+            }
+        )
+        parts
 
 
 {-| Pairs the parts of a type with those of the declared type. A type variable of the declared result

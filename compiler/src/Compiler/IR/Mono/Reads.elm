@@ -2,13 +2,13 @@ module Compiler.IR.Mono.Reads exposing
     ( Read(..), Miss, missed, Asked(..), both
     , SpecTable, ofSpec, derive, noneLoaded, fromAnswers, notLoadedSpec
     , SpecSet, has
-    , MemberTable, ofMember, deriveMembers
+    , MemberTable, ofMember, deriveMembers, deriveMembersWhenAsked
     , GlobalTable, ofGlobal, ofAccessor
     , LambdaTable, ofLambda
     , Asks, noAsks, withAsks, countAsks, onlyAsked, lambdasOnlyAsked, inSlice, lambdaInSlice
     , Loaded, loadedOf, partOf, wholeOnly, everything, onlySpecs
     , nodesOf, tablesOf, missedOf, settled, settledWith, withMissed, fromMixed
-    , fromAll, fromSome, fromRegistry, setFromAll, setFromRegistry, globalsFromRegistry, loadedOnly, setLoadedOnly, setNoneLoaded, countAll, wholeRows, completeRows
+    , fromAll, fromSome, fromRegistry, candidatesOf, setFromAll, setFromRegistry, loadedOnly, setLoadedOnly, setNoneLoaded, countAll, wholeRows, completeRows
     , membersFromAll, membersMade, membersLoadedOnly, membersExcept, membersNoneLoaded, globalsFromAll, globalsLoadedOnly, globalKey, lambdasFromAll, lambdasLoadedOnly
     , Notes, noNotes, note
     , Noted, noted, known, withMiss, map, andNotes, keepWhole, toLoad, Outcome(..), outcome, everythingLoaded, wholeAnswer, askedText
@@ -33,7 +33,8 @@ calls it can only get at the result with the notes in hand (`andNotes`), or with
 **Who makes a table says what is loaded.** `Nothing` in the nodes of a program means that the program has no such
 specialization, or that it is not loaded. So every maker of a table takes a `Loaded`. The graph has it (`loadedOf`), from where the graph was
 put together. A pass or a maker of tables hands on the one it was given. It never says itself that all is loaded: `everything` is for tests.
-The registry is another matter. Every build has all of it, so tables made from it alone take none (`fromRegistry`).
+The registry is another matter. Every build knows of every specialization that there is one, its global and its symbol, so tables made from these alone take none (`fromRegistry`). Its type can be
+missing (`Registry.Unfiled`): what is made from types says so (`candidatesOf`).
 
 **Two rules for the code that asks**, which `test/scripts/check-whole-program-reads.py` checks where it can:
 
@@ -58,13 +59,13 @@ graph of the whole program `settled` crashes as `everythingLoaded` does.
 @docs Read, Miss, missed, Asked, both
 @docs SpecTable, ofSpec, derive, noneLoaded, fromAnswers, notLoadedSpec
 @docs SpecSet, has
-@docs MemberTable, ofMember, deriveMembers
+@docs MemberTable, ofMember, deriveMembers, deriveMembersWhenAsked
 @docs GlobalTable, ofGlobal, ofAccessor
 @docs LambdaTable, ofLambda
 @docs Asks, noAsks, withAsks, countAsks, onlyAsked, lambdasOnlyAsked, inSlice, lambdaInSlice
 @docs Loaded, loadedOf, partOf, wholeOnly, everything, onlySpecs
 @docs nodesOf, tablesOf, missedOf, settled, settledWith, withMissed, fromMixed
-@docs fromAll, fromSome, fromRegistry, setFromAll, setFromRegistry, globalsFromRegistry, loadedOnly, setLoadedOnly, setNoneLoaded, countAll, wholeRows, completeRows
+@docs fromAll, fromSome, fromRegistry, candidatesOf, setFromAll, setFromRegistry, loadedOnly, setLoadedOnly, setNoneLoaded, countAll, wholeRows, completeRows
 @docs membersFromAll, membersMade, membersLoadedOnly, membersExcept, membersNoneLoaded, globalsFromAll, globalsLoadedOnly, globalKey, lambdasFromAll, lambdasLoadedOnly
 @docs Notes, noNotes, note
 @docs Noted, noted, known, withMiss, map, andNotes, keepWhole, toLoad, Outcome, outcome, everythingLoaded, wholeAnswer, askedText
@@ -74,8 +75,9 @@ graph of the whole program `settled` crashes as `everythingLoaded` does.
 import Array exposing (Array)
 import Compiler.Core.Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
-import Compiler.IR.Mono exposing (Global(..), MonoGraph(..), SpecId, SpecializationRegistry)
+import Compiler.IR.Mono exposing (Global(..), MonoGraph(..), MonoType, SpecId, SpecializationRegistry)
 import Compiler.IR.Mono.Loaded as Loaded
+import Compiler.IR.Mono.Registry as Registry
 import Data.BitSet as BitSet exposing (BitSet)
 import Dict exposing (Dict)
 import Set exposing (Set)
@@ -258,53 +260,115 @@ program can only give a part of it.
 The last field is the name to load a member under that has no row, and `Nothing` when the program has nothing for
 such a member.
 
+`MembersWhenAsked` is a table that finds its answer for a member when it is asked (`deriveMembersWhenAsked`). Two such tables cannot be compared.
+
 -}
 type MemberTable a
     = MemberTable (Dict Int (Read a)) (Maybe String)
+    | MembersWhenAsked (Int -> Read a)
 
 
 {-| Returns what the table has for a member.
 -}
 ofMember : Int -> MemberTable a -> Read a
-ofMember member (MemberTable rows rest) =
-    case Dict.get member rows of
-        Just answer ->
-            answer
+ofMember member table =
+    case table of
+        MemberTable rows rest ->
+            case Dict.get member rows of
+                Just answer ->
+                    answer
 
-        Nothing ->
-            case rest of
                 Nothing ->
-                    Absent
+                    case rest of
+                        Nothing ->
+                            Absent
 
-                Just name ->
-                    NotLoaded (Miss (OfMember name member) [])
+                        Just name ->
+                            NotLoaded (Miss (OfMember name member) [])
+
+        MembersWhenAsked answer ->
+            answer member
+
+
+{-| Whether the table has a row for the member. One that answers when it is asked has one for every member.
+-}
+hasMember : Int -> MemberTable a -> Bool
+hasMember member table =
+    case table of
+        MemberTable rows _ ->
+            Dict.member member rows
+
+        MembersWhenAsked _ ->
+            True
+
+
+{-| The name to load a member under that has no row, if the table has one.
+-}
+restOfMembers : MemberTable a -> Maybe String
+restOfMembers table =
+    case table of
+        MemberTable _ rest ->
+            rest
+
+        MembersWhenAsked _ ->
+            Nothing
 
 
 {-| Returns the table of what `f` makes of the answers of two tables, for each member that one of them has a row
 for. For any other member it answers what is not loaded in the first of the two that has not loaded everything.
 -}
 deriveMembers : (Int -> Read a -> Read b -> Read c) -> MemberTable a -> MemberTable b -> MemberTable c
-deriveMembers f ((MemberTable rowsA restA) as a) ((MemberTable rowsB restB) as b) =
-    let
-        row : Int -> Dict Int (Read c) -> Dict Int (Read c)
-        row member =
-            Dict.insert member (f member (ofMember member a) (ofMember member b))
-    in
-    MemberTable
-        (Dict.merge
-            (\member _ -> row member)
-            (\member _ _ -> row member)
-            (\member _ -> row member)
-            rowsA
-            rowsB
-            Dict.empty
-        )
-        (case restA of
-            Just _ ->
-                restA
+deriveMembers f a b =
+    case ( a, b ) of
+        ( MemberTable rowsA restA, MemberTable rowsB restB ) ->
+            let
+                row : Int -> Dict Int (Read c) -> Dict Int (Read c)
+                row member =
+                    Dict.insert member (f member (ofMember member a) (ofMember member b))
+            in
+            MemberTable
+                (Dict.merge
+                    (\member _ -> row member)
+                    (\member _ _ -> row member)
+                    (\member _ -> row member)
+                    rowsA
+                    rowsB
+                    Dict.empty
+                )
+                (case restA of
+                    Just _ ->
+                        restA
 
-            Nothing ->
-                restB
+                    Nothing ->
+                        restB
+                )
+
+        _ ->
+            deriveMembersWhenAsked f a b
+
+
+{-| Returns a table that answers for every member what the table of `deriveMembers` answers, and finds the answer when the member is asked for. This is
+for a table of which few members are asked: the other makes an answer for every member that has a row.
+-}
+deriveMembersWhenAsked : (Int -> Read a -> Read b -> Read c) -> MemberTable a -> MemberTable b -> MemberTable c
+deriveMembersWhenAsked f a b =
+    MembersWhenAsked
+        (\member ->
+            if hasMember member a || hasMember member b then
+                f member (ofMember member a) (ofMember member b)
+
+            else
+                case restOfMembers a of
+                    Just name ->
+                        NotLoaded (Miss (OfMember name member) [])
+
+                    Nothing ->
+                        case restOfMembers b of
+                            Just name ->
+                                NotLoaded (Miss (OfMember name member) [])
+
+                            Nothing ->
+                                Absent
         )
 
 
@@ -848,12 +912,60 @@ fromMixed (Loaded count some) mixed name rows =
         False
 
 
-{-| Returns the table with the name `name` of `rows`, by SpecId, that were made from a registry alone. A build has all of its registry, also
-when it has not loaded all nodes. So a missing row means that there is no such specialization, or that the registry says no such thing of it.
+{-| Returns the table with the name `name` of `rows`, by SpecId, that were made from what a registry says of every specialization: that there is one, its global
+(`Registry.globals`) and its symbol, but not its type (`Registry.Unfiled`). A build knows this of all of them, also when it has not loaded all nodes. So a missing row means that there is no such specialization, or that the registry says no such thing of it.
 -}
 fromRegistry : SpecializationRegistry -> String -> Array (Maybe a) -> SpecTable a
 fromRegistry registry =
     fromAll (everything registry.nextId)
+
+
+{-| Returns the table with the name `name` of what `one` makes of each specialization of a global, the one with the greatest SpecId first. When this build
+has not read the type of some of them, the answer names all of these.
+-}
+candidatesOf : String -> (SpecId -> MonoType -> a) -> SpecializationRegistry -> GlobalTable (List a)
+candidatesOf name one registry =
+    let
+        put : Global -> (Read (List a) -> Read (List a)) -> Dict ( String, String ) (Read (List a)) -> Dict ( String, String ) (Read (List a))
+        put global f =
+            Dict.update (globalKey global) (Maybe.withDefault Absent >> f >> Just)
+
+        add : SpecId -> Registry.Entry -> Dict ( String, String ) (Read (List a)) -> Dict ( String, String ) (Read (List a))
+        add specId entry acc =
+            case entry of
+                Registry.Filed global monoType ->
+                    put global
+                        (\found ->
+                            case found of
+                                Known others ->
+                                    Known (one specId monoType :: others)
+
+                                Absent ->
+                                    Known [ one specId monoType ]
+
+                                NotLoaded miss ->
+                                    NotLoaded miss
+                        )
+                        acc
+
+                Registry.Unfiled global ->
+                    put global
+                        (\found ->
+                            case found of
+                                NotLoaded (Miss first others) ->
+                                    NotLoaded (Miss (OfSpec name specId) (first :: others))
+
+                                _ ->
+                                    NotLoaded (Miss (OfSpec name specId) [])
+                        )
+                        acc
+
+                Registry.NoSpec ->
+                    acc
+    in
+    GlobalTable
+        (List.foldl (\specId acc -> add specId (Registry.entryAt specId registry) acc) Dict.empty (List.range 0 (Registry.size registry - 1)))
+        Nothing
 
 
 {-| Does for a set what `fromRegistry` does.
@@ -861,13 +973,6 @@ fromRegistry registry =
 setFromRegistry : SpecializationRegistry -> String -> BitSet -> SpecSet
 setFromRegistry registry =
     setFromAll (everything registry.nextId)
-
-
-{-| Does for a table of globals what `fromRegistry` does.
--}
-globalsFromRegistry : SpecializationRegistry -> String -> Dict ( String, String ) a -> GlobalTable a
-globalsFromRegistry registry =
-    globalsFromAll (everything registry.nextId)
 
 
 {-| Returns the table with the name `name` of what `row` gives for each SpecId of the program. `Nothing` means what it does for
@@ -1011,8 +1116,20 @@ membersLoadedOnly name loaded table =
 loaded under `name`.
 -}
 membersExcept : String -> Set Int -> MemberTable a -> MemberTable a
-membersExcept name missing (MemberTable rows rest) =
-    MemberTable (Set.foldl (\member -> Dict.insert member (NotLoaded (Miss (OfMember name member) []))) rows missing) rest
+membersExcept name missing table =
+    case table of
+        MemberTable rows rest ->
+            MemberTable (Set.foldl (\member -> Dict.insert member (NotLoaded (Miss (OfMember name member) []))) rows missing) rest
+
+        MembersWhenAsked answer ->
+            MembersWhenAsked
+                (\member ->
+                    if Set.member member missing then
+                        NotLoaded (Miss (OfMember name member) [])
+
+                    else
+                        answer member
+                )
 
 
 {-| Returns the table with the name `name` of a build that has loaded nothing of it.

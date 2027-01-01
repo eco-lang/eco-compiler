@@ -238,7 +238,7 @@ twoModules =
                     ]
                     ()
         , Test.test "the returned state keeps no rewritten type" <|
-            \_ -> Expect.equal ( "", Dict.empty ) ( state.sharedModule, state.sharedTypes )
+            \_ -> Expect.equal [ True, True, True ] (List.map Dict.isEmpty (state.sharedTypes :: List.map .sharedTypes (Dict.values state.others)))
         ]
 
 

@@ -289,6 +289,7 @@ graph =
             , reverseMapping = Array.fromList (List.map (Tuple.first >> Just) entries)
             , countByGlobal = Kv.empty
             , lambdaPlaces = Dict.empty
+            , unfiled = Array.empty
             , unitModules = Dict.empty
             , symbols = Array.fromList (List.indexedMap (\specId _ -> "M_s_$_" ++ String.fromInt specId) entries)
             }

@@ -397,6 +397,7 @@ statsWithSwitches report exprs =
                     , reverseMapping = Array.empty
                     , countByGlobal = Kv.empty
                     , lambdaPlaces = Dict.empty
+                    , unfiled = Array.empty
                     , unitModules = Dict.empty
                     , symbols = Array.empty
                     }

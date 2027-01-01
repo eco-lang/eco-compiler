@@ -21,6 +21,7 @@ Exit 0 iff every case was as described. Local only (CMake target `end-early`).
 """
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -31,10 +32,13 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from small_edits_common import fell_back
+
 import facts_reasons
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 OPTIMIZED = ("--optimize",)
+SETS_AT = 5  # where a package's typed artefacts say how many sets of versions they are for (Builder/Deps/Details.elm)
 KEPT_OUTPUT = 4  # the kind of the entry (Compiler/GenerateMlir/Store.elm)
 
 ELM_JSON = {
@@ -254,6 +258,8 @@ class Project:
         self.n += 1
         tag = f"{self.n:02d}-{re.sub('[^a-z0-9]+', '-', what.lower())[:50]}"
         got, log = self.run(self.cwd, tag, incremental, flags, config, roots, extra)
+        if fell_back(log):
+            raise Wrong(f"{what}: it did not use the stored state file to the end: {fell_back(log)} ({tag}.log)")
         said = left_out(log)
         SKIPPED.append((f"{self.name} {tag}", said))
         if facts_reasons.unlisted(log):
@@ -642,6 +648,122 @@ class WithPackage(Project):
 
     def packages(self):
         return self.package
+
+
+class WithJsonPackage(WithPackage):
+    """The program with a package that depends on elm/json, whose version the program chooses. `text` is the package's module."""
+
+    def __init__(self, args, name, folder, text, json_version="1.1.4"):
+        self.text = text
+        super().__init__(args, os.path.join(name, folder))
+        self.elm_json["dependencies"]["direct"]["elm/json"] = json_version
+        self.extra = ("--local-package", f"eco/endearly={self.dir}")
+
+    def set(self, _body, more=""):
+        super().set("n", more)
+        path = os.path.join(self.dir, "elm.json")
+        with open(path, encoding="utf-8") as f:
+            outline = json.load(f)
+        outline["dependencies"]["elm/json"] = "1.0.0 <= v < 2.0.0"
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(outline, f)
+        with open(os.path.join(self.dir, "src", "Extra.elm"), "w", encoding="utf-8") as f:
+            f.write(self.text)
+        self.package = self.text
+
+    def change(self, text):
+        self.text = text
+        self.set("")
+
+    def artefacts(self):
+        """The paths of the package's typed artefacts in the package cache, of this text of it."""
+        home = os.environ.get("ECO_HOME") or os.path.expanduser("~/.eco")
+        found = []
+        for path in glob.glob(os.path.join(home, "*", "packages", "eco", "endearly", "*", "typed-artifacts.dat")):
+            with open(os.path.join(os.path.dirname(path), "src", "Extra.elm"), encoding="utf-8") as f:
+                if f.read() == self.text:
+                    found.append(path)
+        return found
+
+
+def json_package(body, comment="More.", also="", exposes=""):
+    """The text of a package's module."""
+    return (f"module Extra exposing (more{exposes})\n\n{{-| Extra\n\n@docs more{exposes}\n\n-}}\n\nimport Json.Encode\n\n\n{also}"
+            f"{{-| {comment}\n-}}\nmore : Int -> Int\nmore n =\n    {body} + String.length (Json.Encode.encode 0 (Json.Encode.int n))\n")
+
+
+def sets_of_versions(path):
+    """How many sets of versions of its dependencies a package's typed artefacts are for."""
+    with open(path, "rb") as f:
+        return int.from_bytes(f.read(SETS_AT + 4)[SETS_AT:], "big")
+
+
+def remade_for_another(args, name, text):
+    """A program that has been built, whose package was then compiled again for a program with another version of elm/json."""
+    p = WithJsonPackage(args, name, "one", text)
+    # An earlier run of this script may have left the artefacts with both versions in them.
+    for path in p.artefacts():
+        os.remove(path)
+    p.build("base", "none", extra=p.extra)
+    p.build("no edit", "check1", extra=p.extra)
+    path, = p.artefacts()
+    before = sets_of_versions(path)
+    q = WithJsonPackage(args, name, "other", text, "1.1.3")
+    q.build("the other program", "none", extra=q.extra)
+    if (before, sets_of_versions(path)) != (1, 2):
+        raise Wrong(f"the artefacts are for {before} and then {sets_of_versions(path)} sets of versions, not for 1 and then 2")
+    return p
+
+
+@case
+def package_remade_for_another_program(args, name):
+    p = remade_for_another(args, name, json_package("n + 1", "For a build without an edit."))
+    p.build("no edit after the package was made again", "check1", extra=p.extra)
+
+
+@case
+def package_remade_and_an_edit(args, name):
+    p = remade_for_another(args, name, json_package("n + 1", "For a build with an edit."))
+    p.sources["C"] = p.sources["C"].replace("scale 2 5", "scale 2 6")
+    log = p.build("an edit after the package was made again", "none", extra=p.extra)
+    computed = re.findall(r"^DEFINITIONS computed (.*)$", log, re.M)
+    if [w.split("/")[-1] for line in computed for w in line.split()] != ["C"]:
+        raise Wrong(f"the definitions of other modules than C were computed again: {computed or 'more than the line names'}")
+
+
+def program_of(path):
+    """What a package's typed artefacts hold for generating code, which is what they are hashed by: all but the list and the interfaces."""
+    with open(path, "rb") as f:
+        data = f.read()
+    return data[SETS_AT + int.from_bytes(data[1:SETS_AT], "big"):]
+
+
+@case
+def package_interface_alone_changes(args, name):
+    """An edit of a package that changes what its modules are compiled against, and nothing of what code is generated from: the package's hash is what
+    it was, and the edit must be seen all the same, since the project's modules are compiled again."""
+    alias = "{{-| A size.\n-}}\ntype alias Size =\n    {}\n\n\n".format
+    first = json_package("n + 1", also=alias("Int"), exposes=", Size")
+    p = WithJsonPackage(args, name, "one", first)
+    p.sources["C"] = p.sources["C"].replace("import Extra\n", "import Extra exposing (Size)\n").replace("scale 2 5", "scale 2 5 ++ show size").rstrip("\n") \
+        + "\n\n\nsize : Size\nsize =\n    7\n\n\nshow : a -> String\nshow _ =\n    \"\"\n"
+    p.sources["C"] = p.sources["C"].replace("String.fromInt (scale 2 5 ++ show size)", "String.fromInt (scale 2 5) ++ show size")
+    p.build("base", "none", extra=p.extra)
+    p.build("no edit", "check1", extra=p.extra)
+    path, = p.artefacts()
+    steps = [("another type behind an alias", json_package("n + 1", also=alias("Float"), exposes=", Size"), "none", False),
+             ("the alias is not exposed any more", json_package("n + 1", also=alias("Float")), None, True),
+             ("and is again, with a comment that is new", json_package("n + 1", "Even more.", also=alias("Float"), exposes=", Size"), None, False),
+             ("as at first", first, None, False)]
+    for what, text, ended, fails in steps:
+        p.change(text)
+        p.build(what, ended, extra=p.extra, fails=fails)
+        now, = p.artefacts()
+        if now == path or program_of(now) != program_of(path):
+            raise Wrong(f"{what}: this edit was to leave what code is generated from as it is, so the case shows nothing")
+        path = now
+        if not fails:
+            p.build("no edit", "check1", extra=p.extra)
 
 
 @case

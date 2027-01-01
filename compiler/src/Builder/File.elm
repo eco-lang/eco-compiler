@@ -1,6 +1,6 @@
 module Builder.File exposing
     ( Time(..), getTime, zeroTime, timeEncoder, timeDecoder
-    , readBinary, readBinaryOfVersion, readBinaryHashed, readRecorded, hashFile, writeBinary, writeBinaryHashed
+    , readBinary, readBinaryOfVersion, readBinaryHashed, readRecorded, hashFile, hashPart, writeBinary, writeBinaryHashed
     , readUtf8, readUtf8OrError, writeUtf8
     , readHashed
     , writePackage, copyPackageSource, fingerprintPackageSource
@@ -31,7 +31,7 @@ only puts error messages in order.
 
 # Binary File Operations
 
-@docs readBinary, readBinaryOfVersion, readBinaryHashed, readRecorded, hashFile, writeBinary, writeBinaryHashed
+@docs readBinary, readBinaryOfVersion, readBinaryHashed, readRecorded, hashFile, hashPart, writeBinary, writeBinaryHashed
 
 
 # UTF-8 File Operations
@@ -173,12 +173,11 @@ readBinaryOfVersion isOther decoder path =
         |> Task.map (Maybe.andThen identity)
 
 
-{-| `readBinary`, with the hash (`Eco.Hash.bytes128`) of the bytes that were
-decoded.
+{-| `readBinary`, with the hash that `hashOf` gives for the bytes that were decoded. Where it gives none, the file counts as damaged.
 -}
-readBinaryHashed : Bytes.Decode.Decoder a -> FilePath -> Task Never (Maybe ( String, a ))
-readBinaryHashed decoder =
-    readBytesWith (\bytes -> Maybe.map (Tuple.pair (Eco.Hash.bytes128 bytes)) (Bytes.Decode.decode decoder bytes))
+readBinaryHashed : (Bytes -> Maybe String) -> Bytes.Decode.Decoder a -> FilePath -> Task Never (Maybe ( String, a ))
+readBinaryHashed hashOf decoder =
+    readBytesWith (\bytes -> Maybe.map2 Tuple.pair (hashOf bytes) (Bytes.Decode.decode decoder bytes))
 
 
 {-| Reads and decodes the file at `path` if its bytes have the hash `recorded`
@@ -208,9 +207,17 @@ readRecorded recorded decoder path =
 there or cannot be read.
 -}
 hashFile : FilePath -> Task Never (Maybe String)
-hashFile path =
+hashFile =
+    hashPart (\bytes -> Just (Eco.Hash.bytes128 bytes))
+
+
+{-| Returns the hash that `hashOf` gives for the bytes of a file, or `Nothing` when it gives none or the file is not
+there or cannot be read.
+-}
+hashPart : (Bytes -> Maybe String) -> FilePath -> Task Never (Maybe String)
+hashPart hashOf path =
     Utils.readBytesIfPossible path
-        |> Task.map (Maybe.map Eco.Hash.bytes128)
+        |> Task.map (Maybe.andThen hashOf)
 
 
 readBytesWith : (Bytes -> Maybe a) -> FilePath -> Task Never (Maybe a)

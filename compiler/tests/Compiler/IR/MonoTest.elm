@@ -47,7 +47,7 @@ What the tests establish:
     of a key already present keeps the key first stored and its place, and a key
     removed and inserted again goes last.
 
-  - `Mono.monoTypeToElm` writes a type as Elm source does, with parentheses only
+  - `Mono.monoTypesToElm` writes a type as Elm source does, with parentheses only
     where they are needed.
 
 Among what is not tested: that types that are not `eqLayout` get different
@@ -94,7 +94,7 @@ suite =
         ]
 
 
-{-| The test of `Mono.monoTypeToElm`.
+{-| The test of `Mono.monoTypesToElm`.
 -}
 elmText : Test
 elmText =
@@ -107,17 +107,19 @@ elmText =
         function =
             Mono.mFunction Mono.topSynth
     in
-    Test.test "monoTypeToElm writes Elm source" <|
+    Test.test "monoTypesToElm writes Elm source, with the variables numbered in the order they come" <|
         \_ ->
             [ custom "Box" [ custom "Box" [ Mono.MString ], custom "Id" [], Mono.mList Mono.MInt ]
             , function [ function [ Mono.MInt ] Mono.MFloat, Mono.mList (function [ Mono.MChar ] Mono.MUnit) ] (function [ Mono.MInt ] Mono.MBool)
-            , Mono.mRecord (Dict.fromList [ ( "a", Mono.mTuple (Mono.T2 Mono.MInt (custom "Id" [])) ), ( "b", Mono.MVar (Id.fromComparable 12) Mono.CEcoValue ) ])
+            , Mono.mRecord (Dict.fromList [ ( "a", Mono.mTuple (Mono.T2 Mono.MInt (custom "Id" [])) ), ( "b", Mono.MVar (Id.fromComparable 1099511627790) Mono.CEcoValue ) ])
+            , function [ Mono.MVar (Id.fromComparable 12) Mono.CEcoValue ] (Mono.MVar (Id.fromComparable 1099511627790) Mono.CEcoValue)
             ]
-                |> List.map Mono.monoTypeToElm
+                |> Mono.monoTypesToElm
                 |> Expect.equal
                     [ "Main.Box (Main.Box String) Main.Id (List Int)"
                     , "(Int -> Float) -> List (Char -> ()) -> Int -> Bool"
-                    , "{ a : ( Int, Main.Id ), b : a12 }"
+                    , "{ a : ( Int, Main.Id ), b : a0 }"
+                    , "a1 -> a0"
                     ]
 
 

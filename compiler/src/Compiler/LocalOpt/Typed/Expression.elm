@@ -3,6 +3,7 @@ module Compiler.LocalOpt.Typed.Expression exposing
     , optimize, optimizePotentialTailCall
     , destructArgs
     , findAnnotation, lookupAnnotationType
+    , peelFunctionType
     )
 
 {-| Monomorphization needs to know the type of every expression it specializes,
@@ -55,6 +56,7 @@ not in tail position here.
 @docs optimize, optimizePotentialTailCall
 @docs destructArgs
 @docs findAnnotation, lookupAnnotationType
+@docs peelFunctionType
 
 -}
 
@@ -116,8 +118,10 @@ buildFunctionType argTypes resultType =
 
 
 {-| Returns what is left of `tipe` after removing `n` argument types from the
-front. It stops early at anything that is not a `Can.TLambda`, an alias of a
-function type included, and returns that.
+front. An alias of a function type counts as that function type while there are
+arguments to remove, since a definition can take more arguments than its annotation
+shows: with `type alias Step a = Int -> a`, two are gone from `Char -> Step a` to
+`a`. It stops early at anything else, and returns that.
 -}
 peelFunctionType : Int -> Can.Type Name -> Can.Type Name
 peelFunctionType n tipe =
@@ -128,6 +132,9 @@ peelFunctionType n tipe =
         case tipe of
             Can.TLambda _ _ result ->
                 peelFunctionType (n - 1) result
+
+            Can.TAlias _ _ args aliasType ->
+                peelFunctionType n (Type.dealias args aliasType)
 
             _ ->
                 tipe

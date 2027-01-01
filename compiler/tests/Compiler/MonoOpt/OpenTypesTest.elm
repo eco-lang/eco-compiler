@@ -240,6 +240,7 @@ run memberOrigins specs exprs argument =
                 , reverseMapping = Array.fromList (Nothing :: List.map (\( t, _ ) -> Just ( Mono.Global home "target", t )) specs)
                 , countByGlobal = Kv.empty
                 , lambdaPlaces = Dict.empty
+                , unfiled = Array.empty
                 , unitModules = Dict.empty
                 , symbols = Array.empty
                 }

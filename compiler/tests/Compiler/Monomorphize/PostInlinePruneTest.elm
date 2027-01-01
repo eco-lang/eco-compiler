@@ -55,7 +55,8 @@ What the tests establish:
   - T3, on `inlineAwayModule`: the spec of `main` is live after the prune. A
     graph with no `main` would pass unchecked.
   - T4, on `inlineAwayModule`: after the prune, a spec has an entry in the
-    registry's `reverseMapping` exactly when it is live.
+    registry's `reverseMapping` exactly when it is live, and so in its `unfiled`
+    when no type is filed (MONO_073).
   - T5: no dangling reference after the prune, on each of the three modules.
     The program-independent form of T4 and T5 (MONO\_011 after the post-inline
     prune: closed, hygienic, nothing unreachable, registry in step) runs over
@@ -88,6 +89,7 @@ import Compiler.AST.SourceBuilder
         )
 import Compiler.Config as Config
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Source as Src
 import Compiler.MonoOpt.InlineRun as InlineRun
 import Compiler.Monomorphize.Prune as Prune
@@ -212,6 +214,35 @@ suite =
                                         |> Tuple.second
                             in
                             Expect.equal [] mismatched
+                        )
+            , Test.test "the same for a specialization whose type stays in the state file" <|
+                \_ ->
+                    withGraphs inlineAwayModule
+                        (\(Mono.MonoGraph before) after ->
+                            let
+                                registry : Mono.SpecializationRegistry
+                                registry =
+                                    before.registry
+
+                                (Mono.MonoGraph pruned) =
+                                    Prune.pruneAfterInline (\_ -> [])
+                                        (Mono.MonoGraph
+                                            { before
+                                                | registry =
+                                                    { registry
+                                                        | reverseMapping = Array.map (\_ -> Nothing) registry.reverseMapping
+                                                        , unfiled = Array.map (Maybe.map Tuple.first) registry.reverseMapping
+                                                    }
+                                            }
+                                        )
+
+                                ids : List Mono.SpecId
+                                ids =
+                                    List.range 0 (Array.length before.nodes - 1)
+                            in
+                            Expect.equal
+                                ( List.map (isLive after) ids, True )
+                                ( List.map (\specId -> Registry.has specId pruned.registry) ids, List.any (not << isLive after) ids )
                         )
             ]
         , Test.describe "T5 — the graph stays CLOSED (MONO_011)"

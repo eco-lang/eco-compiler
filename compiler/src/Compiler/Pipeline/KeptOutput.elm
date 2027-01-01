@@ -243,7 +243,8 @@ hashLines lines =
 in one word for the `--stats` line, or `Nothing` when it may.
 
 It may only when both caches are on in the ordinary way, no order is shuffled, every
-setting of `test` is at its default, and no report, census, dump or validator is on.
+setting of `test` is at its default but those that change nothing that a build writes
+(`SpecState.withoutForced`; `stubCheck` is one of them, and has to check), and no report, census, dump or validator is on.
 Those settings are not in the stamp, or not meant to change the output, so a build that
 is made to check or to report something would otherwise be given the kept output and
 check nothing (BUILD\_003).
@@ -269,7 +270,7 @@ refusalOf config =
     if config.test.shuffle /= 0 || config.test.shuffleSolver then
         Just "shuffle"
 
-    else if config.test /= Config.default.test then
+    else if config.test.stubCheck || SpecState.withoutForced config.test /= Config.default.test then
         Just "test-setting"
 
     else if reports config then

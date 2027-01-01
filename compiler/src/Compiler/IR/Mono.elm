@@ -17,7 +17,7 @@ module Compiler.IR.Mono exposing
     , layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
     , LayoutSet, layoutSetEmpty, layoutSetInsert, layoutSetMember, layoutSetFromList, layoutSetUnion, layoutSetSize
     , hashChild, mCustom, mFunction
-    , mList, mRecord, mTuple, monoTypeToDebugString, monoTypeToElm, nodeType, overlayAnnotations
+    , mList, mRecord, mTuple, monoTypeToDebugString, monoTypesToElm, nodeType, overlayAnnotations
     , recoverStoredSets, resolveNumberType, resultTypeOf, shallowLayoutKey, singletonHeadMember
     , specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList, specKeyType
     , specMapEmpty, specMapFoldl
@@ -109,7 +109,7 @@ made.
 @docs layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
 @docs LayoutSet, layoutSetEmpty, layoutSetInsert, layoutSetMember, layoutSetFromList, layoutSetUnion, layoutSetSize
 @docs hashChild, mCustom, mFunction
-@docs mList, mRecord, mTuple, monoTypeToDebugString, monoTypeToElm, nodeType, overlayAnnotations
+@docs mList, mRecord, mTuple, monoTypeToDebugString, monoTypesToElm, nodeType, overlayAnnotations
 @docs recoverStoredSets, resolveNumberType, resultTypeOf, shallowLayoutKey, singletonHeadMember
 @docs specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList, specKeyType
 @docs specMapEmpty, specMapFoldl
@@ -3403,7 +3403,11 @@ type alias SpecId =
 `nextId` is the SpecId the next new specialization will get. `mapping` finds a
 specialization's SpecId from its `SpecKey`. `reverseMapping` holds, at each
 SpecId's index, the global and type recorded for that specialization, or
-`Nothing` for one that has been pruned. `countByGlobal` counts the
+`Nothing` for one that has been pruned. `unfiled` has the global of each
+specialization of the state file of an earlier build whose type this build has
+not read, and `reverseMapping` has `Nothing` for it too. It is empty when there
+is none. So a step after the monomorphizer asks `Compiler.IR.Mono.Registry`
+(`entryAt`, `has`, `globalAt`) and does not read `reverseMapping`. `countByGlobal` counts the
 specializations created for each global.
 
 `mapping` and `countByGlobal` serve the monomorphizer. The graph it returns has
@@ -3430,6 +3434,7 @@ type alias SpecializationRegistry =
     { nextId : Int
     , mapping : SpecKeyMap SpecId
     , reverseMapping : Array (Maybe ( Global, MonoType ))
+    , unfiled : Array (Maybe Global)
     , countByGlobal : Kv Global Int
     , symbols : Array String
     , lambdaPlaces : Dict Int String
@@ -4127,16 +4132,54 @@ monoTypeToDebugString monoType =
             "MVar#" ++ String.fromInt (Id.toComparable mvarId)
 
 
-{-| Returns a type as Elm source would write it, for a message to the user. A custom type has its
-module's name before it, and an unknown type is a variable with its number, as `a12`. Lambda sets are
-left out, so two types that differ only in those give the same text.
+{-| Returns types as Elm source would write them, for a message to the user. A custom type has its
+module's name before it, and an unknown type is a variable with a number, as `a1`. The variables are numbered
+from 0 as they come in the list, the same variable with one number in all of the types: their own ids say
+nothing to the user, and they are not the same in each build. Lambda sets are left out, so two types that differ
+only in those give the same text.
 -}
-monoTypeToElm : MonoType -> String
-monoTypeToElm monoType =
+monoTypesToElm : List MonoType -> List String
+monoTypesToElm types =
+    let
+        numbered : MonoType -> Dict Int Int -> Dict Int Int
+        numbered t found =
+            case t of
+                MVar mvarId _ ->
+                    if Dict.member (Id.toComparable mvarId) found then
+                        found
+
+                    else
+                        Dict.insert (Id.toComparable mvarId) (Dict.size found) found
+
+                MList element ->
+                    numbered (Hash.value element) found
+
+                MTuple elements ->
+                    List.foldl (Hash.value >> numbered) found (tupleToList elements)
+
+                MRecord fields ->
+                    Dict.foldl (\_ field -> numbered (Hash.value field)) found fields
+
+                MCustom _ _ args ->
+                    List.foldl (Hash.value >> numbered) found args
+
+                MFunction _ params result ->
+                    List.foldl (Hash.value >> numbered) found (params ++ [ result ])
+
+                _ ->
+                    found
+    in
+    List.map (monoTypeToElm (List.foldl numbered Dict.empty types)) types
+
+
+{-| Does what `monoTypesToElm` does for one type, with the numbers of the variables given.
+-}
+monoTypeToElm : Dict Int Int -> MonoType -> String
+monoTypeToElm variables monoType =
     let
         part : Hashed MonoType -> String
         part =
-            Hash.value >> monoTypeToElm
+            Hash.value >> monoTypeToElm variables
 
         -- A part that needs parentheses after a type's name.
         argument : Hashed MonoType -> String
@@ -4196,7 +4239,7 @@ monoTypeToElm monoType =
             String.join " -> " (List.map parameter params ++ [ part result ])
 
         MVar mvarId _ ->
-            "a" ++ String.fromInt (Id.toComparable mvarId)
+            "a" ++ String.fromInt (Maybe.withDefault 0 (Dict.get (Id.toComparable mvarId) variables))
 
 
 {-| A path into the value a decision tree tests, like `MonoPath` but without a

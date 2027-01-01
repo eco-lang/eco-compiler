@@ -1,4 +1,4 @@
-module Compiler.Monomorphize.DynamicTypes exposing (run, findFunction, typeName)
+module Compiler.Monomorphize.DynamicTypes exposing (run, findFunction, typeName, namesTyped)
 
 {-| A `Dynamic` value carries the run-time id of its type, and the kernel that
 makes one of an Elm value must be told that id. This module finds the type at
@@ -31,7 +31,7 @@ For two kinds of type that can be unsound, and `run` rejects the witness:
 
 `findFunction` and `typeName` also serve `Compiler.Monomorphize.PortTypes`.
 
-@docs run, findFunction, typeName
+@docs run, findFunction, typeName, namesTyped
 
 -}
 
@@ -171,6 +171,20 @@ countTyped expr ( calls, refs ) =
 
         _ ->
             ( calls, refs )
+
+
+{-| Tells whether `expr` is a reference to the Dynamic kernel `from` or `witnessFor`, as a callee or
+otherwise. `run` changes or rejects only a node that has such an expression in it. The expressions inside
+`expr` are not looked at.
+-}
+namesTyped : Mono.MonoExpr -> Bool
+namesTyped expr =
+    case expr of
+        Mono.MonoVarKernel _ "Eco" "Dynamic" name _ ->
+            isTyped name
+
+        _ ->
+            False
 
 
 {-| Tells whether the Dynamic kernel `name` is `from` or `witnessFor`.

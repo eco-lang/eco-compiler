@@ -29,6 +29,7 @@ import Compiler.GenerateMlir.SpecFacts as SpecFacts
 import Compiler.GenerateMlir.StructReturnRun as StructReturnRun
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Reads as Reads
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.MonoOpt.InlineRun as InlineRun
 import Compiler.MonoOpt.InlineSimplify as InlineSimplify
@@ -38,12 +39,12 @@ import Data.BitSet as BitSet exposing (BitSet)
 import Dict
 
 
-{-| Returns the tables with what the registry of a program says: the global, the type and the symbol of each
+{-| Returns the tables with what the registry of a program says: the global and the symbol of each
 specialization. The other tables have nothing loaded, and closures have no stable names.
 -}
 ofRegistry : Mono.SpecializationRegistry -> Ctx.Tables
 ofRegistry registry =
-    { keys = Reads.fromRegistry registry "key" registry.reverseMapping
+    { globals = Reads.fromRegistry registry "global" (Registry.globals registry)
     , symbols = Reads.fromRegistry registry "symbol" (StableNames.symbolsOf registry)
     , signatures = Reads.noneLoaded "signature"
     , constructors = Reads.noneLoaded "constructor"
@@ -248,7 +249,7 @@ thunks (Mono.MonoGraph { registry, main }) facts =
 
         program : ConstThunksRun.Program
         program =
-            { globals = Reads.fromRegistry registry "global" (Array.map (Maybe.map Tuple.first) registry.reverseMapping)
+            { globals = Reads.fromRegistry registry "global" (Registry.globals registry)
             , arities = Reads.fromAll facts.loaded "signature" arities
             , constants =
                 wholeOf "constant constructor"

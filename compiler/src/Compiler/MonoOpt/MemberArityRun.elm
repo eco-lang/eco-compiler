@@ -11,6 +11,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Facts.GivenRows as GivenRows
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Reads as Reads
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.MonoOpt.MemberArity as MemberArity
 import Dict exposing (Dict)
 import Set exposing (Set)
@@ -33,7 +34,13 @@ memberArities rows ((Mono.MonoGraph mono) as graph) =
         whole =
             GivenRows.wholeOf rows graph
     in
-    MemberArity.arities
+    -- Beside rows of a part of the program the calls of few nodes ask, so the answer for a member is found when it is asked for.
+    (if GivenRows.isMixed rows then
+        MemberArity.aritiesWhenAsked
+
+     else
+        MemberArity.arities
+    )
         { closures = GivenRows.membersTable rows graph "closures" (\() -> closures)
         , origins = Reads.membersFromAll whole "origins" mono.lssMemberOrigins
         , globals = Reads.globalsFromAll whole "globals" globals
@@ -80,8 +87,8 @@ byMemberAndGlobal rows (Mono.MonoGraph mono) =
                     case maybeFacts of
                         Just facts ->
                             ( List.foldl addClosure byMember facts.closures
-                            , case Array.get specId mono.registry.reverseMapping |> Maybe.andThen identity of
-                                Just ( Mono.Global home name, _ ) ->
+                            , case Registry.globalAt specId mono.registry of
+                                Just (Mono.Global home name) ->
                                     Dict.update ( ModuleName.toComparableCanonical home, name )
                                         (\old -> Just (facts.own :: Maybe.withDefault [] old))
                                         byGlobal

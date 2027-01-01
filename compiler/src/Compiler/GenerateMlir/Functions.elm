@@ -46,7 +46,6 @@ functions.
 -}
 
 import Compiler.Config as Config
-import Compiler.Core.Annotation as A
 import Compiler.Core.Index as Index
 import Compiler.Core.Name as Name
 import Compiler.Elm.ModuleName as ModuleName
@@ -357,18 +356,9 @@ generateRegisterPorts ctx0 typeIds ports flagsDecoder managers =
                 case flagsDecoder of
                     Just initSpecId ->
                         let
-                            initType : Mono.MonoType
-                            initType =
-                                case Reads.inSlice initSpecId ctxAfterFlagsType.tables.keys of
-                                    Just ( _, t ) ->
-                                        t
-
-                                    Nothing ->
-                                        crash ("Functions: MONO_005 no registry entry for SpecId " ++ String.fromInt initSpecId)
-
                             -- The closure value of the flags init, made as any reference to the global is.
                             initResult =
-                                Expr.generateExpr ctxAfterFlagsType (Mono.MonoVarGlobal A.zero initSpecId initType)
+                                Expr.generateVarGlobal ctxAfterFlagsType initSpecId
 
                             ( resultVar, c1 ) =
                                 Ctx.freshVar initResult.ctx

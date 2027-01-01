@@ -1,7 +1,7 @@
 module Compiler.GenerateMlir.Store exposing
     ( Store, open, pathOf
     , Found(..), Kind(..)
-    , readEntry, writeEntry
+    , readEntry, readNamed, writeEntry
     , readFragment, writeFragment
     , touchEntry, touchFragment
     , encodeEntry, decodeEntry, layoutVersion
@@ -57,7 +57,7 @@ file which its manifest does not name sets the file's time to now (`touchEntry`,
 
 @docs Store, open, pathOf
 @docs Found, Kind
-@docs readEntry, writeEntry
+@docs readEntry, readNamed, writeEntry
 @docs readFragment, writeFragment
 @docs touchEntry, touchFragment
 @docs encodeEntry, decodeEntry, layoutVersion
@@ -280,6 +280,27 @@ readEntry store kind key decode =
         )
 
 
+{-| Reads the payload of an entry that is named by the hash of its payload, and
+decodes it with `decode`: `hash` is the key of the entry, and the payload must
+have this hash. The payload is hashed once for it, as for any entry. An entry
+under this key with another payload is `Damaged`, and so is removed if possible.
+-}
+readNamed : Store -> Kind -> String -> (Bytes -> Maybe a) -> Task Never (Found a)
+readNamed store kind hash decode =
+    readChecked (entryPath store kind hash)
+        (\bytes ->
+            hashedEntry kind store.stamp hash bytes
+                |> Maybe.andThen
+                    (\( found, payload ) ->
+                        if found == hash then
+                            decode payload
+
+                        else
+                            Nothing
+                    )
+        )
+
+
 {-| Writes the entry `key`, replacing what is there, and returns whether that
 succeeded.
 -}
@@ -315,6 +336,15 @@ whole entry of this kind, stamp and key.
 -}
 decodeEntry : Kind -> String -> String -> Bytes -> Maybe Bytes
 decodeEntry kind stamp key bytes =
+    Maybe.map Tuple.second (hashedEntry kind stamp key bytes)
+
+
+{-| Returns the hash of the payload of an entry's file `bytes` and the payload,
+or `Nothing` unless it is a whole entry of this kind, stamp and key: the hash is
+the one that the file has for its payload too.
+-}
+hashedEntry : Kind -> String -> String -> Bytes -> Maybe ( String, Bytes )
+hashedEntry kind stamp key bytes =
     let
         headerWidth : Int
         headerWidth =
@@ -331,14 +361,19 @@ decodeEntry kind stamp key bytes =
         payloadWidth =
             Bytes.width bytes - headerWidth
 
-        accept : ( ( String, List Int, List String ), Bytes ) -> Maybe Bytes
+        accept : ( ( String, List Int, List String ), Bytes ) -> Maybe ( String, Bytes )
         accept ( ( m, ns, ss ), payload ) =
-            if
-                (m == magic)
-                    && (ns == [ layoutVersion, kindTag kind, payloadWidth ])
-                    && (ss == [ stamp, key, Eco.Hash.bytes128 payload ])
-            then
-                Just payload
+            if (m == magic) && (ns == [ layoutVersion, kindTag kind, payloadWidth ]) then
+                let
+                    hash : String
+                    hash =
+                        Eco.Hash.bytes128 payload
+                in
+                if ss == [ stamp, key, hash ] then
+                    Just ( hash, payload )
+
+                else
+                    Nothing
 
             else
                 Nothing

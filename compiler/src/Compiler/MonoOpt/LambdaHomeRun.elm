@@ -60,6 +60,7 @@ import Compiler.Facts.GivenRows as GivenRows
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.IR.Mono.Reads as Reads
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.MonoOpt.AbiCloningRun as AbiCloningRun
 import Compiler.MonoOpt.EachNode as EachNode
@@ -295,8 +296,8 @@ addHome rows facts hashes registry member lambda acc =
             { acc | homes = Dict.insert member home acc.homes }
 
         ( LambdaHome.Standard, holder :: _ ) ->
-            case Array.get holder registry.reverseMapping of
-                Just (Just ( Mono.Global home name, _ )) ->
+            case Registry.globalAt holder registry of
+                Just (Mono.Global home name) ->
                     let
                         global : Mono.Global
                         global =

@@ -77,6 +77,7 @@ import Array exposing (Array)
 import Compiler.Config as Config
 import Compiler.Core.Name exposing (Name)
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.MonoOpt.Borrow.Constrain as C
 import Compiler.MonoOpt.Borrow.Dsu as Dsu
@@ -367,23 +368,10 @@ have several specializations.
 -}
 buildGlobalIndex : Mono.SpecializationRegistry -> Dict String (List ( Mono.MonoType, Mono.SpecId ))
 buildGlobalIndex registry =
-    Tuple.second
-        (Array.foldl
-            (\maybe ( specId, acc ) ->
-                case maybe of
-                    Just ( g, ty ) ->
-                        ( specId + 1
-                        , Dict.update (Mono.toComparableGlobal g)
-                            (\ex -> Just (( ty, specId ) :: Maybe.withDefault [] ex))
-                            acc
-                        )
-
-                    Nothing ->
-                        ( specId + 1, acc )
-            )
-            ( 0, Dict.empty )
-            registry.reverseMapping
-        )
+    Registry.foldlLive
+        (\specId global tipe -> Dict.update (Mono.toComparableGlobal global) (\known -> Just (( tipe, specId ) :: Maybe.withDefault [] known)))
+        Dict.empty
+        registry
 
 
 {-| Builds a constraint environment that finds callee signatures with `lookup`

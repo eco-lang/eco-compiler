@@ -11,6 +11,7 @@ import Array exposing (Array)
 import Compiler.Config as Config
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Reads as Reads
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Dict
 
@@ -19,7 +20,7 @@ import Dict
 -}
 tablesOf : Reads.Loaded -> Mono.MonoGraph -> Array (Maybe ListTemplate.Row) -> ListTemplate.Tables
 tablesOf loaded (Mono.MonoGraph g) rows =
-    { globals = Reads.fromRegistry g.registry "global" (Array.map (Maybe.map Tuple.first) g.registry.reverseMapping)
+    { globals = Reads.fromRegistry g.registry "global" (Registry.globals g.registry)
     , stamps = Reads.fromSome loaded "callback stamp" (\specId -> Dict.get specId g.listCallbacks)
     , rows = Reads.fromAll loaded "list template" rows
     }

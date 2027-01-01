@@ -4,7 +4,8 @@ module Compiler.IR.Mono.Registry exposing
     , getOrCreateSpecId
     , getOrCreateSpecIdExact, getOrCreateSpecIdKeyed, joinStored
     , lookupSpecKey, keyOf, foldlLive
-    , updateRegistryType
+    , Entry(..), entryAt, has, globalAt, globalOf, globals, size
+    , updateRegistryType, withDropped, withTypesOf
     , EndlessCheck(..), breadthLimitMessage, createdCount, prettyGlobal, typeNodesLimitMessage
     )
 
@@ -45,7 +46,8 @@ an exceeded limit. It does not check the limits.
 @docs getOrCreateSpecId
 @docs getOrCreateSpecIdExact, getOrCreateSpecIdKeyed, joinStored
 @docs lookupSpecKey, keyOf, foldlLive
-@docs updateRegistryType
+@docs Entry, entryAt, has, globalAt, globalOf, globals, size
+@docs updateRegistryType, withDropped, withTypesOf
 
 
 # Specialization Budget
@@ -54,7 +56,7 @@ an exceeded limit. It does not check the limits.
 
 -}
 
-import Array
+import Array exposing (Array)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono exposing (Global, MonoType, SpecId, SpecializationRegistry)
 import Dict
@@ -97,6 +99,7 @@ emptyRegistry =
     { nextId = 0
     , mapping = Mono.specKeyMapEmpty
     , reverseMapping = Array.empty
+    , unfiled = Array.empty
     , countByGlobal = Kv.empty
     , symbols = Array.empty
     , lambdaPlaces = Dict.empty
@@ -375,12 +378,170 @@ updateRegistryType specId actualType registry =
             }
 
 
+{-| What a registry has of a specialization.
+
+`Unfiled` is one of the state file of an earlier build, of which only the global is known: this build has not read its type. `NoSpec` means that
+the program has no such specialization.
+
+-}
+type Entry
+    = Filed Global MonoType
+    | Unfiled Global
+    | NoSpec
+
+
+{-| Returns what the registry has of a specialization.
+-}
+entryAt : SpecId -> SpecializationRegistry -> Entry
+entryAt specId registry =
+    case Array.get specId registry.reverseMapping of
+        Just (Just ( global, monoType )) ->
+            Filed global monoType
+
+        _ ->
+            case Array.get specId registry.unfiled of
+                Just (Just global) ->
+                    Unfiled global
+
+                _ ->
+                    NoSpec
+
+
+{-| Tells whether the program has the specialization, filed or not.
+-}
+has : SpecId -> SpecializationRegistry -> Bool
+has specId registry =
+    entryAt specId registry /= NoSpec
+
+
+{-| Returns the global of a specialization, filed or not, or `Nothing` when the program has no such specialization.
+-}
+globalAt : SpecId -> SpecializationRegistry -> Maybe Global
+globalAt specId registry =
+    case entryAt specId registry of
+        Filed global _ ->
+            Just global
+
+        Unfiled global ->
+            Just global
+
+        NoSpec ->
+            Nothing
+
+
+{-| Does what `globalAt` does for a specialization that the program must have, and crashes the compiler when it has not.
+-}
+globalOf : SpecId -> SpecializationRegistry -> Global
+globalOf specId registry =
+    case globalAt specId registry of
+        Just global ->
+            global
+
+        Nothing ->
+            System.Crash.crash ("Registry.globalOf: MONO_005 no registry entry for SpecId " ++ String.fromInt specId)
+
+
+{-| Returns the global of every specialization, filed or not, by SpecId.
+-}
+globals : SpecializationRegistry -> Array (Maybe Global)
+globals registry =
+    if Array.isEmpty registry.unfiled then
+        Array.map (Maybe.map Tuple.first) registry.reverseMapping
+
+    else
+        Array.initialize (size registry) (\specId -> globalAt specId registry)
+
+
+{-| Returns the second registry, of the final program, with the entries of the first for the specializations that were dropped in between.
+Rows name those too. One that was dropped and was not filed comes back as one that is not filed.
+-}
+withDropped : SpecializationRegistry -> SpecializationRegistry -> SpecializationRegistry
+withDropped before after =
+    let
+        entry : Int -> Maybe ( Global, MonoType ) -> Maybe ( Global, MonoType )
+        entry specId now =
+            case now of
+                Just _ ->
+                    now
+
+                Nothing ->
+                    Array.get specId before.reverseMapping |> Maybe.andThen identity
+
+        symbol : Int -> String -> String
+        symbol specId now =
+            if now == "" then
+                Maybe.withDefault "" (Array.get specId before.symbols)
+
+            else
+                now
+    in
+    { after
+        | reverseMapping = Array.indexedMap entry after.reverseMapping
+        , unfiled =
+            if Array.isEmpty before.unfiled then
+                after.unfiled
+
+            else
+                Array.initialize (size after)
+                    (\specId ->
+                        case entryAt specId after of
+                            NoSpec ->
+                                Array.get specId before.unfiled |> Maybe.andThen identity
+
+                            Unfiled global ->
+                                Just global
+
+                            Filed _ _ ->
+                                Nothing
+                    )
+        , symbols = Array.indexedMap symbol after.symbols
+    }
+
+
+{-| Returns the second registry with the types that the first has for some specializations, each of them only if the second has the specialization and not its
+type. One that the second registry does not have stays absent. `change` is applied to each type: what was done with the types that the second registry has
+already.
+-}
+withTypesOf : (MonoType -> MonoType) -> SpecializationRegistry -> List SpecId -> SpecializationRegistry -> SpecializationRegistry
+withTypesOf change from wanted into =
+    List.foldl
+        (\specId registry ->
+            case ( entryAt specId registry, entryAt specId from ) of
+                ( Unfiled global, Filed _ monoType ) ->
+                    { registry
+                        | reverseMapping = Array.set specId (Just ( global, change monoType )) registry.reverseMapping
+                        , unfiled = Array.set specId Nothing registry.unfiled
+                    }
+
+                _ ->
+                    registry
+        )
+        into
+        wanted
+
+
+{-| Returns the number of SpecIds that the registry has a place for.
+-}
+size : SpecializationRegistry -> Int
+size registry =
+    Array.length registry.reverseMapping
+
+
 {-| Returns the global and type recorded for `specId`, or `Nothing` when there
-is no recorded entry for it.
+is no such specialization. It is for a caller that knows that the type was read, such as one that has the node.
+For one that is not filed it crashes the compiler: `entryAt` tells it from one that does not exist.
 -}
 lookupSpecKey : SpecId -> SpecializationRegistry -> Maybe ( Global, MonoType )
 lookupSpecKey specId registry =
-    Array.get specId registry.reverseMapping |> Maybe.andThen identity
+    case entryAt specId registry of
+        Filed global monoType ->
+            Just ( global, monoType )
+
+        NoSpec ->
+            Nothing
+
+        Unfiled global ->
+            System.Crash.crash ("Registry: MONO_073 the type of SpecId " ++ String.fromInt specId ++ " (" ++ prettyGlobal global ++ ") is asked for and not filed")
 
 
 {-| Returns the global and type recorded for `specId`, and crashes the compiler
@@ -399,19 +560,23 @@ keyOf specId registry =
 
 {-| Folds `f` over the specializations that have a recorded entry, in ascending
 `SpecId` order, with the global and type recorded for each. A `SpecId` whose
-entry has been cleared is skipped.
+entry has been cleared is skipped. It is for a registry in which everything is filed, and crashes the compiler otherwise.
 -}
 foldlLive : (SpecId -> Global -> MonoType -> a -> a) -> a -> SpecializationRegistry -> a
 foldlLive f acc0 registry =
-    Array.foldl
-        (\entry ( specId, acc ) ->
-            case entry of
-                Just ( global, monoType ) ->
-                    ( specId + 1, f specId global monoType acc )
+    if not (Array.isEmpty registry.unfiled) then
+        System.Crash.crash "Registry.foldlLive: MONO_073 a step goes over all types, and some are not filed"
 
-                Nothing ->
-                    ( specId + 1, acc )
-        )
-        ( 0, acc0 )
-        registry.reverseMapping
-        |> Tuple.second
+    else
+        Array.foldl
+            (\entry ( specId, acc ) ->
+                case entry of
+                    Just ( global, monoType ) ->
+                        ( specId + 1, f specId global monoType acc )
+
+                    Nothing ->
+                        ( specId + 1, acc )
+            )
+            ( 0, acc0 )
+            registry.reverseMapping
+            |> Tuple.second

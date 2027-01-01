@@ -14,6 +14,9 @@ of the program before the edit:
 Then the definitions file alone is damaged, once for each kind of damage: every module is computed, every record is
 taken, and the file is written as it was.
 
+Last, a program of two modules of which the one that is not edited uses Debug. It is built with --debug, edited, and built with --optimize alone. That build
+does not decode the other module, and must refuse the program as a build from nothing does, in the same words.
+
 usage: check-definitions.py --eco ECO --out DIR [--build optimized|dev] [--only EDIT,...]
 
 Exit 0 iff every build was as described. Local only (part of the CMake target `state-file`).
@@ -28,6 +31,8 @@ import shutil
 import subprocess
 import sys
 import time
+
+from small_edits_common import fell_back
 
 # An optimized build keeps caches only when it is asked to (the setting `incremental`), and this gate is about them.
 os.environ["ECO_INCREMENTAL"] = "1"
@@ -83,6 +88,7 @@ class Gate:
         counts["names"] = d.group(1).split() if d else []
         ok = r.returncode == 0 and os.path.exists(out)
         self.check(tag, ok, "the build failed: " + (log.strip().splitlines() or [""])[-1])
+        self.check(tag, not fell_back(log), f"it did not use the stored state file to the end: {fell_back(log)}")
         return (read(out) if ok else None), counts
 
     def files(self):
@@ -92,7 +98,7 @@ class Gate:
             for n in names:
                 if n.endswith(".ecuk"):
                     path = os.path.join(d, n)
-                    kind = "definitions" if b"definitions 1" in read(path)[HEADER:HEADER + 16] else "state"
+                    kind = "definitions" if b"definitions " in read(path)[HEADER:HEADER + 16] else "state"
                     assert kind not in found, (path, found)
                     found[kind] = path
         return found
@@ -178,6 +184,73 @@ class Gate:
             self.check(f"damage {kind}", c.get("computed") == total and c.get("taken") == c.get("live"), str(c))
             if self.failures == before:
                 print(f"OK damage {kind}", flush=True)
+
+        if self.args.build == "optimized" and not self.args.only:
+            self.debug_mark()
+
+    def debug_mark(self):
+        before = self.failures
+
+        def build(where, flags):
+            cfg = os.path.join(self.args.out, "debug-mark.json")
+            write(cfg, json.dumps({"incremental": True, "names": {"facts": "skip", "factsMost": 0}}).encode())
+            cmd = [self.args.eco, "make", "src/A.elm", "--optimize", *flags, "--stats", "--config", cfg, "--output=out.mlir",
+                   "--local-package", f"eco/kernel={ROOT}/eco-kernel"]
+            r = subprocess.run(cmd, cwd=where, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+            log = r.stdout.decode("utf-8", "replace")
+            with open(os.path.join(self.args.out, "debug-mark.log"), "a", encoding="utf-8") as f:
+                f.write(log)
+            at = log.find("-- DEBUG REMNANTS")
+            # A native compiler prints the statistics of its garbage collector after the message, and those differ from build to build.
+            return r.returncode, log[at:].split("\n[gc-stats]")[0].rstrip() if at >= 0 else ""
+
+        def program(where, number):
+            os.makedirs(os.path.join(where, "src"), exist_ok=True)
+            write(os.path.join(where, "elm.json"), DEBUG_JSON.encode())
+            write(os.path.join(where, "src", "B.elm"), DEBUG_B.encode())
+            write(os.path.join(where, "src", "A.elm"), (DEBUG_A % number).encode())
+
+        warm, clean = (os.path.join(self.args.out, n) for n in ("debug-mark", "debug-mark-clean"))
+        program(warm, 1)
+        self.check("debug mark", build(warm, ["--debug"])[0] == 0, "the program is not built with --debug")
+        program(warm, 2)
+        code, said = build(warm, [])
+        program(clean, 2)
+        code0, said0 = build(clean, [])
+        self.check("debug mark", code0 != 0 and said0, "a build from nothing does not refuse the program")
+        self.check("debug mark", code == code0 and said == said0, f"a build from nothing ends with {code0} and the message, this one with {code}: {said[:200]!r}")
+        if self.failures == before:
+            print("OK debug mark", flush=True)
+
+
+DEBUG_JSON = """{
+    "type": "application",
+    "source-directories": ["src"],
+    "elm-version": "0.19.1",
+    "dependencies": { "direct": { "elm/core": "1.0.5", "elm/json": "1.1.4" }, "indirect": {} },
+    "test-dependencies": { "direct": {}, "indirect": {} }
+}
+"""
+DEBUG_A = """port module A exposing (main)
+
+import B
+import Platform
+
+
+port out : String -> Cmd msg
+
+
+main : Program Int Int ()
+main =
+    Platform.worker { init = \\n -> ( n, out (B.show (n + %d)) ), update = \\_ m -> ( m, Cmd.none ), subscriptions = \\_ -> Sub.none }
+"""
+DEBUG_B = """module B exposing (show)
+
+
+show : Int -> String
+show n =
+    Debug.toString (n + 1)
+"""
 
 
 def main():

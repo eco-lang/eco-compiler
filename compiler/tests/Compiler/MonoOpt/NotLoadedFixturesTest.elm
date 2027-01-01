@@ -283,7 +283,7 @@ inlinerTables =
     in
     { summaries = Reads.fromAll (Reads.everything 0) "inline summary" (Array.indexedMap (\specId -> Maybe.map (InlineSimplify.summaryOf Config.default.inline specId)) nodes)
     , recursive = Reads.setFromAll (Reads.everything 0) "recursive" BitSet.empty
-    , names = Reads.fromAll (Reads.everything 0) "name" (Array.fromList (List.map (\name -> Just ( Mono.Global home name, function2 )) [ "f", "g", "h" ]))
+    , names = Reads.fromAll (Reads.everything 0) "name" (Array.fromList (List.map (\name -> Just (Mono.Global home name)) [ "f", "g", "h" ]))
     }
 
 

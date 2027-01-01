@@ -26,6 +26,7 @@ import Compiler.GenerateMlir.Slices as Slices
 import Compiler.GenerateMlir.TablesRun as TablesRun
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Reads as Reads
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Typed.TypeEnv as TypeEnv
@@ -623,11 +624,11 @@ results ((Mono.MonoGraph g) as graph) =
             , closures = closures
             , arities = List.foldl (\( m, n ) -> add m (String.fromInt n)) acc.arities facts.closures
             , origins =
-                (case Array.get specId g.registry.reverseMapping |> Maybe.andThen identity of
-                    Just ( Mono.Global home name, _ ) ->
+                (case Registry.globalAt specId g.registry of
+                    Just (Mono.Global home name) ->
                         add (globalText home name) seen acc.origins
 
-                    Just ( Mono.Accessor field, _ ) ->
+                    Just (Mono.Accessor field) ->
                         add ("." ++ field) seen acc.origins
 
                     Nothing ->

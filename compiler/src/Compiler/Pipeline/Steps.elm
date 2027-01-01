@@ -1,8 +1,8 @@
 module Compiler.Pipeline.Steps exposing
     ( assignFlagsFor, prepareRoot
-    , PreMono, preMono, checkMinted
+    , PreMono, preMono, preMonoBeside, PreMonoWithout, preMonoWithout, Known, knownOf, preMonoMore, besideDiffers, checkMinted
     , monomorphize, monomorphizeEntry, monomorphizeWithDump, monomorphizeStaged, monomorphizeWithState, checkStageArity, checkDynamic, checkPortTypes, checkNatives, checkLayout, checkLambdaHomes
-    , representation, SourceRows, representationWith
+    , representation, SourceRows, representationWith, representationBeside, twoFormsBeside
     , inline, InlineInput, prepareInline, inlinePrepared, inlineConfigOf, knownCtorCase, prune, pruneBeside, checkPruned
     , GlobalOptResult, globalOptCore, globalOptCoreWithStages, cse, dedupe, hoist, hoistWith, checkClosureStaging, checkForms
     )
@@ -44,7 +44,7 @@ only under `mono.validate`, `checkForms` also under `repr.validate`.
 
 # Pre-monomorphization
 
-@docs PreMono, preMono, checkMinted
+@docs PreMono, preMono, preMonoBeside, PreMonoWithout, preMonoWithout, Known, knownOf, preMonoMore, besideDiffers, checkMinted
 
 
 # Monomorphization
@@ -54,7 +54,7 @@ only under `mono.validate`, `checkForms` also under `repr.validate`.
 
 # Representation
 
-@docs representation, SourceRows, representationWith
+@docs representation, SourceRows, representationWith, representationBeside, twoFormsBeside
 
 
 # Post-monomorphization inlining
@@ -72,15 +72,21 @@ import Array
 import Bitwise
 import Compiler.Config as Config
 import Compiler.Core.Name exposing (Name)
+import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Facts.GivenRows as GivenRows
 import Compiler.Facts.Mode as FactsMode
+import Compiler.IR.Canonical as Can
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Reads as Reads
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.Traverse as MonoTraverse
+import Compiler.IR.Typed.BodyHash as BodyHash
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.SharedType as SharedType
+import Compiler.IR.Typed.Stub as Stub
 import Compiler.IR.Typed.TypeEnv as TypeEnv
+import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.MonoOpt.AbiCloningRun as AbiCloningRun
 import Compiler.MonoOpt.CafCensus as CafCensus
 import Compiler.MonoOpt.CafDedupeRun as CafDedupeRun
@@ -114,6 +120,7 @@ import Compiler.Monomorphize.PortTypes as PortTypes
 import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Compiler.Monomorphize.Shuffle as Shuffle
+import Compiler.Monomorphize.Solver.LssInfer as LssInfer
 import Compiler.Monomorphize.Solver.Monomorphize as MonoSolver
 import Compiler.Monomorphize.Solver.SpecState as SpecState
 import Compiler.Monomorphize.Subst.Monomorphize as Monomorphize
@@ -121,13 +128,16 @@ import Compiler.Monomorphize.ValidateForms as ValidateForms
 import Compiler.Monomorphize.ValidateLayout as ValidateLayout
 import Compiler.Monomorphize.ValidateLimits as ValidateLimits
 import Compiler.PreMono.AliasForward as AliasForward
+import Compiler.PreMono.AssignMVarIds as AssignMVarIds
 import Compiler.PreMono.EntryPrep as EntryPrep
 import Compiler.PreMono.EtaExpand as EtaExpand
 import Compiler.PreMono.Fresh as Fresh
 import Compiler.PreMono.InlineSimplify as InlineSimplify
 import Compiler.PreMono.TypedDebugValues as TypedDebugValues
 import Compiler.PreMono.TypedKernelValues as TypedKernelValues
+import Data.Map as DMap
 import Dict exposing (Dict)
+import Kv
 import Set
 import System.Crash exposing (crash)
 
@@ -226,13 +236,85 @@ id state unchanged.
 
 -}
 preMono : Config.EcoConfig -> EntryPrep.Assigned -> PreMono
-preMono ecoConfig assignedRaw =
+preMono =
+    preMonoBeside EtaExpand.nothingBeside
+
+
+{-| Does what `preMono` does for a program without the bodies of some definitions, of which
+`beside` says what the passes have to know. Each node that is there comes out as in the
+whole program. It is not for a config with `inline.preMono`, whose inliner copies bodies,
+or `inline.report`, which counts in all of them.
+-}
+preMonoBeside : EtaExpand.Beside -> Config.EcoConfig -> EntryPrep.Assigned -> PreMono
+preMonoBeside beside ecoConfig assigned =
+    passes (MakeTables beside) ecoConfig assigned
+        |> Tuple.first
+
+
+{-| What each pass looks up of the whole program. Those of a pass are made from the program as the passes before it leave it.
+-}
+type alias Tables =
+    { forward : AliasForward.Tables
+    , eta : EtaExpand.Tables
+    , debug : TypedDebugValues.Tables
+    , kernel : TypedKernelValues.Tables
+    }
+
+
+{-| Where the tables of the passes come from: each is made from the graph that its pass is given, or all were made before, and then the
+graph can be a part of the program.
+-}
+type Lookups
+    = MakeTables EtaExpand.Beside
+    | HaveTables Tables
+
+
+{-| Runs the passes before the monomorphizer, and returns the tables that they used.
+-}
+passes : Lookups -> Config.EcoConfig -> EntryPrep.Assigned -> ( PreMono, Tables )
+passes lookups ecoConfig assignedRaw =
     let
+        tablesForward : AliasForward.Tables
+        tablesForward =
+            case lookups of
+                MakeTables _ ->
+                    AliasForward.tablesOf assignedRaw.graph
+
+                HaveTables tables ->
+                    tables.forward
+
+        tablesEta : EtaExpand.Tables
+        tablesEta =
+            case lookups of
+                MakeTables beside ->
+                    EtaExpand.tablesOf beside ecoConfig.inline assigned0.graph
+
+                HaveTables tables ->
+                    tables.eta
+
+        tablesDebug : TypedDebugValues.Tables
+        tablesDebug =
+            case lookups of
+                MakeTables _ ->
+                    TypedDebugValues.tablesOf assignedEta.graph
+
+                HaveTables tables ->
+                    tables.debug
+
+        tablesKernel : TypedKernelValues.Tables
+        tablesKernel =
+            case lookups of
+                MakeTables _ ->
+                    TypedKernelValues.tablesOf assignedDebug.graph
+
+                HaveTables tables ->
+                    tables.kernel
+
         ( assigned0, afwdMetrics ) =
             if ecoConfig.inline.aliasForward || ecoConfig.inline.report then
                 let
                     ( gAfwd, stateAfwd, metrics ) =
-                        AliasForward.run ecoConfig.inline assignedRaw.mvarState assignedRaw.graph
+                        AliasForward.runWithTables tablesForward ecoConfig.inline assignedRaw.mvarState assignedRaw.graph
                 in
                 ( { assignedRaw | graph = gAfwd, mvarState = stateAfwd }, metrics )
 
@@ -243,7 +325,7 @@ preMono ecoConfig assignedRaw =
             if ecoConfig.inline.etaExpand || ecoConfig.inline.report then
                 let
                     done =
-                        EtaExpand.runWithFacts ecoConfig.names.stable ecoConfig.inline assigned0.mvarState assigned0.graph
+                        EtaExpand.runWithTables tablesEta ecoConfig.names.stable ecoConfig.inline assigned0.mvarState assigned0.graph
                 in
                 ( { assigned0 | graph = done.graph, mvarState = done.state }, done.metrics, done.facts )
 
@@ -253,14 +335,14 @@ preMono ecoConfig assignedRaw =
         ( assignedDebug, debugMetrics ) =
             let
                 ( gDebug, stateDebug, metrics ) =
-                    TypedDebugValues.run assignedEta.mvarState assignedEta.graph
+                    TypedDebugValues.runWithTables tablesDebug assignedEta.mvarState assignedEta.graph
             in
             ( { assignedEta | graph = gDebug, mvarState = stateDebug }, metrics )
 
         ( assignedKernel, kernelMetrics ) =
             let
                 ( gKernel, stateKernel, metrics ) =
-                    TypedKernelValues.runWith ecoConfig.names.stable ecoConfig.inline.etaKernels assignedDebug.mvarState assignedDebug.graph
+                    TypedKernelValues.runWithTables tablesKernel ecoConfig.names.stable ecoConfig.inline.etaKernels assignedDebug.mvarState assignedDebug.graph
             in
             ( { assignedDebug | graph = gKernel, mvarState = stateKernel }, metrics )
 
@@ -275,19 +357,369 @@ preMono ecoConfig assignedRaw =
             else
                 ( assignedKernel, InlineSimplify.emptyMetrics )
     in
-    { assigned = assigned1
-    , aliasForward = afwdMetrics
-    , etaExpand = etaMetrics
-    , debugValues = debugMetrics
-    , kernelValues = kernelMetrics
-    , inline = preInlineMetrics
-    , etaFacts =
-        if ecoConfig.inline.preMono then
-            Nothing
+    ( { assigned = assigned1
+      , aliasForward = afwdMetrics
+      , etaExpand = etaMetrics
+      , debugValues = debugMetrics
+      , kernelValues = kernelMetrics
+      , inline = preInlineMetrics
+      , etaFacts =
+            if ecoConfig.inline.preMono then
+                Nothing
 
-        else
-            Just etaFacts
+            else
+                Just etaFacts
+      }
+    , { forward = tablesForward, eta = tablesEta, debug = tablesDebug, kernel = tablesKernel }
+    )
+
+
+{-| A program after the passes of which some modules were left without their bodies: what there is of
+it, and the definitions that have no body, as their stubs have them. `prepared` is the same program
+before the passes, and `stubs` the definitions that had no body then.
+-}
+type alias PreMonoWithout =
+    { prepared : EntryPrep.Assigned
+    , stubs : AssignMVarIds.Outside TypeIds.MVarId
+    , passed : PreMono
+    , outside : AssignMVarIds.Outside TypeIds.MVarId
     }
+
+
+{-| Does what `prepareRoot` and `preMono` do for a program of which the bodies of the modules for
+which `isLeftOut` holds are not loaded: `outside` has what their stubs have. `after` has the
+number of parameters that the η-expansion predicts; a definition for which it is asked and has none is the
+error.
+
+A stub has a definition that is another name of something whole. When η-expansion makes a
+lambda of one, the lambda gets its number after those of the bodies of its module, which are not
+there. So it is without a body from then on, as all others of its module are.
+
+-}
+preMonoWithout :
+    Config.EcoConfig
+    -> ModuleName.Canonical
+    -> (TOpt.Global -> Bool)
+    -> (TOpt.Global -> Maybe Int)
+    -> AssignMVarIds.Outside SharedType.Var
+    -> TOpt.GlobalGraph SharedType.Var
+    -> Result TOpt.Global PreMonoWithout
+preMonoWithout ecoConfig rootHome isLeftOut after outside loaded =
+    let
+        prepared : { assigned : EntryPrep.Assigned, outside : AssignMVarIds.Outside TypeIds.MVarId }
+        prepared =
+            EntryPrep.assignInBeside (assignFlagsFor ecoConfig) rootHome "main" outside loaded
+    in
+    EtaExpand.besideOf after prepared.outside
+        |> Result.map
+            (\beside ->
+                let
+                    passed : PreMono
+                    passed =
+                        preMonoBeside beside ecoConfig prepared.assigned
+
+                    ( expanded, graph ) =
+                        AssignMVarIds.leavingOut isLeftOut passed.assigned.graph
+
+                    assigned : EntryPrep.Assigned
+                    assigned =
+                        passed.assigned
+                in
+                { prepared = prepared.assigned
+                , stubs = prepared.outside
+                , passed = { passed | assigned = { assigned | graph = graph } }
+                , outside = DMap.foldl (\g shape acc -> DMap.insert TOpt.toComparableGlobal g shape acc) prepared.outside expanded
+                }
+            )
+
+
+{-| What `preMonoMore` needs of a program to run the passes on a few of its modules: the numbering of the modules, and what the passes
+look up of the whole program.
+-}
+type alias Known =
+    { numbering : AssignMVarIds.Numbering
+    , tables : Tables
+    }
+
+
+{-| Returns what the passes look up of a program, from a run on some of its modules. `after` is as for `preMonoWithout`.
+
+The tables are about every definition with a body as its stub has it, those that are loaded too, and about the nodes that a stub has whole. So
+they have all that they would have from the whole program.
+
+-}
+knownOf : Config.EcoConfig -> (TOpt.Global -> Maybe Int) -> PreMonoWithout -> Result TOpt.Global Known
+knownOf ecoConfig after program =
+    let
+        prepared : EntryPrep.Assigned
+        prepared =
+            program.prepared
+
+        ( loaded, rest ) =
+            AssignMVarIds.leavingOut (\_ -> True) prepared.graph
+    in
+    EtaExpand.besideOf after (DMap.foldl (\g shape acc -> DMap.insert TOpt.toComparableGlobal g shape acc) program.stubs loaded)
+        |> Result.map
+            (\beside ->
+                { numbering = AssignMVarIds.numbering prepared.mvarState
+                , tables = passes (MakeTables beside) ecoConfig { prepared | graph = rest } |> Tuple.second
+                }
+            )
+
+
+{-| Does what `preMonoWithout` does for the modules for which `isWanted` holds, and goes over these modules only. `known` is
+from the run on the same program with other modules loaded. `outside` is as for `preMonoWithout`, and the graph has all nodes and annotations
+of these modules and the scheme roots of the program.
+
+The two graphs, from before and after the passes, have the nodes of these modules as the whole program has them, and no others.
+
+-}
+preMonoMore :
+    Config.EcoConfig
+    -> ModuleName.Canonical
+    -> Known
+    -> (TOpt.Global -> Bool)
+    -> AssignMVarIds.Outside SharedType.Var
+    -> TOpt.GlobalGraph SharedType.Var
+    -> { before : TOpt.GlobalGraph TypeIds.MVarId, passed : PreMono }
+preMonoMore ecoConfig rootHome known isWanted outside loaded =
+    let
+        ( before, state ) =
+            EntryPrep.assignMoreIn known.numbering (assignFlagsFor ecoConfig) rootHome "main" isWanted outside loaded
+    in
+    { before = before
+    , passed =
+        passes (HaveTables known.tables) ecoConfig { graph = before, flags = EntryPrep.NoFlags, mvarState = state, entryHome = rootHome }
+            |> Tuple.first
+    }
+
+
+{-| How the passes come out otherwise for a program when the bodies of some of its modules are
+not loaded, as a text for each thing that does (`test.stubCheck`). `whole` is what `preMono`
+made of `program`, and `after` has the number of parameters that the η-expansion predicts by
+`BodyHash.globalName`, which may be from a file.
+
+The bodies of every second module are left out, and then those of the others. What is there has
+to be the same: each node, what the passes read of every global, the definitions that are other
+names of a global or of a kernel function, the classes of the type variables and the types of
+the definitions without a body. Then each module that was left out is made alone, as a build does that
+needs its bodies later (`preMonoMore`), and is compared in the same way.
+
+-}
+besideDiffers : Config.EcoConfig -> ModuleName.Canonical -> TOpt.GlobalGraph SharedType.Var -> PreMono -> Dict String Int -> List String
+besideDiffers ecoConfig rootHome program whole after =
+    if ecoConfig.inline.preMono || ecoConfig.inline.report then
+        []
+
+    else
+        let
+            modules : Dict String Int
+            modules =
+                (AssignMVarIds.numbering whole.assigned.mvarState).modules
+
+            leftOut : Int -> TOpt.Global -> Bool
+            leftOut half (TOpt.Global home _) =
+                modBy 2 (Maybe.withDefault 0 (Dict.get (ModuleName.toComparableCanonical home) modules)) == half
+        in
+        List.concatMap (\half -> besideDiffersFor ecoConfig rootHome (leftOut half) program whole after) [ 0, 1 ]
+
+
+besideDiffersFor : Config.EcoConfig -> ModuleName.Canonical -> (TOpt.Global -> Bool) -> TOpt.GlobalGraph SharedType.Var -> PreMono -> Dict String Int -> List String
+besideDiffersFor ecoConfig rootHome leftOut program whole after =
+    let
+        ( outside, loaded ) =
+            AssignMVarIds.leavingOut leftOut program
+
+    in
+    case preMonoWithout ecoConfig rootHome leftOut (\g -> Dict.get (BodyHash.globalName g) after) outside loaded of
+        Err g ->
+            [ "no number of parameters after the passes for " ++ BodyHash.globalName g ]
+
+        Ok without ->
+            let
+                part : PreMono
+                part =
+                    without.passed
+
+                nodesOf : PreMono -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId)
+                nodesOf pre =
+                    case pre.assigned.graph of
+                        TOpt.GlobalGraph nodes _ _ _ ->
+                            nodes
+
+                wholeNodes : DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId)
+                wholeNodes =
+                    nodesOf whole
+
+                partNodes : DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId)
+                partNodes =
+                    nodesOf part
+
+                factsOf : PreMono -> TOpt.Global -> List Int
+                factsOf pre =
+                    Maybe.withDefault (\_ -> []) pre.etaFacts
+
+                -- The first global of which `same` does not hold, with the number of them.
+                unlike : String -> List TOpt.Global -> List String
+                unlike what globals =
+                    case globals of
+                        [] ->
+                            []
+
+                        g :: _ ->
+                            [ what ++ " (" ++ String.fromInt (List.length globals) ++ ", the first is " ++ BodyHash.globalName g ++ ")" ]
+
+                selected : (TOpt.Global -> a -> Bool) -> DMap.Dict String TOpt.Global a -> List TOpt.Global
+                selected holds table =
+                    DMap.foldr (\g x acc -> if holds g x then g :: acc else acc) [] table
+
+                typesOf : Stub.Shape TypeIds.MVarId -> List ( Name, Can.Type TypeIds.MVarId )
+                typesOf shape =
+                    case shape of
+                        Stub.Body definition ->
+                            [ ( "", definition.tipe ) ]
+
+                        Stub.Group cycle ->
+                            List.map (\member -> ( member.name, member.tipe )) (cycle.values ++ cycle.functions)
+
+                        Stub.Whole _ ->
+                            []
+
+                aliases : PreMono -> Dict String AliasForward.Target
+                aliases pre =
+                    case AliasForward.aliasMap pre.assigned.graph of
+                        ( table, _, _ ) ->
+                            Kv.foldUnordered (\g target -> Dict.insert (BodyHash.globalName g) target) Dict.empty table
+            in
+            List.concat
+                [ unlike "a node that is loaded"
+                    (selected (\g node -> DMap.get TOpt.toComparableGlobal g wholeNodes /= Just node) partNodes)
+                , unlike "a definition that is nowhere"
+                    (selected (\g _ -> not (DMap.member TOpt.toComparableGlobal g partNodes || DMap.member TOpt.toComparableGlobal g without.outside)) wholeNodes)
+                , unlike "the type of a definition without a body"
+                    (selected (\((TOpt.Global home _) as g) shape -> Maybe.map (Stub.shapeOf home >> typesOf) (DMap.get TOpt.toComparableGlobal g wholeNodes) /= Just (typesOf shape)) without.outside)
+                , unlike "what the passes read of a global"
+                    (selected (\g _ -> factsOf part g /= factsOf whole g) wholeNodes)
+                , if aliases part == aliases whole then
+                    []
+
+                  else
+                    [ "the definitions that are other names of a global" ]
+                , if LssInfer.kernelAliasArities (DMap.toList partNodes) == LssInfer.kernelAliasArities (DMap.toList wholeNodes) then
+                    []
+
+                  else
+                    [ "the definitions that are other names of a kernel function" ]
+                , if Dict.foldl (\v class ok -> ok && Dict.get v whole.assigned.mvarState.superVars == Just class) True part.assigned.mvarState.superVars then
+                    []
+
+                  else
+                    [ "the class of a type variable" ]
+                , if part.assigned.flags == whole.assigned.flags then
+                    []
+
+                  else
+                    [ "the flags of the entry" ]
+                , lateDiffers ecoConfig rootHome (\g -> Dict.get (BodyHash.globalName g) after) outside leftOut program without whole
+                ]
+
+
+{-| What is not as in the whole program when the modules that `without` lacks are made later, one by one (`preMonoMore`): a node, one that is
+missing or too many, or the class of a type variable.
+-}
+lateDiffers :
+    Config.EcoConfig
+    -> ModuleName.Canonical
+    -> (TOpt.Global -> Maybe Int)
+    -> AssignMVarIds.Outside SharedType.Var
+    -> (TOpt.Global -> Bool)
+    -> TOpt.GlobalGraph SharedType.Var
+    -> PreMonoWithout
+    -> PreMono
+    -> List String
+lateDiffers ecoConfig rootHome after outside leftOut (TOpt.GlobalGraph nodes fields annotations roots) without whole =
+    case knownOf ecoConfig after without of
+        Err g ->
+            [ "no number of parameters after the passes for " ++ BodyHash.globalName g ++ ", for a module that is made later" ]
+
+        Ok known ->
+            let
+                keyOf : TOpt.Global -> String
+                keyOf (TOpt.Global home _) =
+                    ModuleName.toComparableCanonical home
+
+                byModule : DMap.Dict String TOpt.Global a -> Dict String (DMap.Dict String TOpt.Global a)
+                byModule table =
+                    DMap.foldl
+                        (\g a acc ->
+                            if leftOut g then
+                                Dict.update (keyOf g) (Maybe.withDefault DMap.empty >> DMap.insert TOpt.toComparableGlobal g a >> Just) acc
+
+                            else
+                                acc
+                        )
+                        Dict.empty
+                        table
+
+                annotationsOf : Dict String (DMap.Dict String TOpt.Global (Can.Annotation SharedType.Var))
+                annotationsOf =
+                    byModule annotations
+
+                nodesAfter : Dict String (DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId))
+                nodesAfter =
+                    case whole.assigned.graph of
+                        TOpt.GlobalGraph wholeNodes _ _ _ ->
+                            byModule wholeNodes
+
+                -- The classes of the whole program, by the number of the module that a type variable is of.
+                classesAfter : Dict Int (Dict Int Vars.SuperType)
+                classesAfter =
+                    Dict.foldl
+                        (\id class -> Dict.update (modBy known.numbering.step id) (Maybe.withDefault Dict.empty >> Dict.insert id class >> Just))
+                        Dict.empty
+                        whole.assigned.mvarState.superVars
+
+                check : String -> DMap.Dict String TOpt.Global (TOpt.Node SharedType.Var) -> List String -> List String
+                check key own acc =
+                    let
+                        late : PreMono
+                        late =
+                            (preMonoMore ecoConfig
+                                rootHome
+                                known
+                                (\g -> keyOf g == key)
+                                outside
+                                (TOpt.GlobalGraph own fields (Maybe.withDefault DMap.empty (Dict.get key annotationsOf)) roots)
+                            ).passed
+
+                        lateNodes : DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId)
+                        lateNodes =
+                            case late.assigned.graph of
+                                TOpt.GlobalGraph made _ _ _ ->
+                                    made
+
+                        classes : Dict Int Vars.SuperType
+                        classes =
+                            Dict.get key known.numbering.modules
+                                |> Maybe.andThen (\number -> Dict.get number classesAfter)
+                                |> Maybe.withDefault Dict.empty
+                    in
+                    (if DMap.toList lateNodes == DMap.toList (Maybe.withDefault DMap.empty (Dict.get key nodesAfter)) then
+                        []
+
+                     else
+                        [ "the nodes of " ++ key ++ " when it is made later" ]
+                    )
+                        ++ (if late.assigned.mvarState.superVars == classes then
+                                []
+
+                            else
+                                [ "the classes of the type variables of " ++ key ++ " when it is made later" ]
+                           )
+                        ++ acc
+            in
+            Dict.foldr check [] (byModule nodes)
+
 
 
 {-| Under `mono.validate`, checks the bodies of the `Define` and `TrackedDefine`
@@ -356,21 +788,35 @@ monomorphizeWithDump ecoConfig globalTypeEnv assigned =
 engine (`MonoSolver.Staged`), so that they can be run and timed one by one. The run
 of another engine is not divided. `state` is the state file of the last build
 (`names.specState`), which only the solver engine reads.
+
+With `state.leave` the graph may lack the nodes that the run left in the state file (`dumps.left`,
+`SpecState.Left`), and says so. With `test.shuffle` set nothing is left: the renumbering needs every node.
+
 -}
 monomorphizeStaged : SpecState.Input -> Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> MonoSolver.Staged
 monomorphizeStaged state ecoConfig globalTypeEnv assigned =
     monomorphizeEntryStaged state ecoConfig "main" globalTypeEnv assigned
-        -- With `test.shuffle` set, renumber the SpecIds and closures.
-        |> MonoSolver.mapStaged (Result.map (\( g, report, dumps ) -> ( Shuffle.shuffleGraph ecoConfig.test.shuffle g, report, dumps )))
+        |> MonoSolver.mapStaged
+            (Result.andThen
+                (\( g, report, dumps ) ->
+                    if ecoConfig.test.shuffle == 0 then
+                        Ok ( g, report, dumps )
+
+                    else
+                        -- With `test.shuffle` set, renumber the SpecIds and closures.
+                        SpecState.withAll dumps.left g
+                            |> Result.map (\whole -> ( Shuffle.shuffleGraph ecoConfig.test.shuffle whole, report, { dumps | left = SpecState.noneLeft } ))
+                )
+            )
 
 
-{-| Runs `monomorphizeStaged` to its end, and returns the graph with what the run
+{-| Runs `monomorphizeStaged` to its end, and returns the graph with every node, and what the run
 gives back about the state file.
 -}
 monomorphizeWithState : SpecState.Input -> Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, SpecState.Output )
 monomorphizeWithState state ecoConfig globalTypeEnv assigned =
     MonoSolver.runStaged (monomorphizeStaged state ecoConfig globalTypeEnv assigned)
-        |> Result.map (\( g, _, dumps ) -> ( g, dumps.state ))
+        |> Result.andThen (\( g, _, dumps ) -> Result.map (\whole -> ( whole, dumps.state )) (SpecState.withAll dumps.left g))
 
 
 {-| Returns what `monomorphizeWithDump` does, with the entry point `entry` in place
@@ -414,7 +860,7 @@ singleStage run =
 -}
 noDumps : MonoSolver.Dumps
 noDumps =
-    { keys = Nothing, names = [], loop = Nothing, state = SpecState.noOutput }
+    { keys = Nothing, names = [], loop = Nothing, state = SpecState.noOutput, left = SpecState.noneLeft }
 
 
 {-| Returns the graph unchanged, or `Err` with a `STAGE ARITY LIMIT` message
@@ -570,7 +1016,29 @@ representation =
 {-| Does what `representation` does, with the facts of the nodes and the types of `Mono.HomeType` given or taken from the graph.
 -}
 representationWith : Maybe SourceRows -> Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> Result String ( Mono.MonoGraph, List String )
-representationWith rows givenConfig typeEnv unmarked =
+representationWith rows config typeEnv graph =
+    representationOf Nothing rows config typeEnv graph |> Result.map Tuple.first
+
+
+{-| Does what `representationWith` does for a build that makes the specializations `isOwn` itself and has rows of an earlier build for the others,
+but for one thing. The two types of a meet are compared (`RepresentationChoice.conflicts`) only for the meets that one of the build's own is a side of:
+its own meets, its uses of others, and the uses of it by others. A meet between two of the others was compared by the build that made their rows. Its
+answer there holds as long as what is chosen for every custom type is what that build chose, which the caller has to see to: `twoFormsBeside` compares
+all meets.
+
+This finds faults of the compiler and decides nothing: the forms are chosen from the types and never from the meets, and in a right program no meet has two forms.
+
+`erase` is what was done with the types in the registry. A type that the registry gets later must be changed by it too (`Compiler.Facts.PartialRun`).
+
+-}
+representationBeside : (Mono.SpecId -> Bool) -> SourceRows -> Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> Result String { graph : Mono.MonoGraph, erase : Mono.MonoType -> Mono.MonoType }
+representationBeside isOwn rows config typeEnv given =
+    representationOf (Just isOwn) (Just rows) config typeEnv given
+        |> Result.map (\( ( graph, _ ), erase ) -> { graph = graph, erase = erase })
+
+
+representationOf : Maybe (Mono.SpecId -> Bool) -> Maybe SourceRows -> Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> Result String ( ( Mono.MonoGraph, List String ), Mono.MonoType -> Mono.MonoType )
+representationOf own rows givenConfig typeEnv unmarked =
     let
         ecoConfig : Config.EcoConfig
         ecoConfig =
@@ -594,7 +1062,7 @@ representationWith rows givenConfig typeEnv unmarked =
             ecoConfig.repr.taggedUnions || ecoConfig.repr.census /= Nothing
     in
     if not anyPass && not checks && not tagNeeded then
-        Ok ( graph, [] )
+        Ok ( ( graph, [] ), identity )
 
     else
         let
@@ -696,9 +1164,7 @@ representationWith rows givenConfig typeEnv unmarked =
             twoForms : List String
             twoForms =
                 if anyPass || ecoConfig.repr.taggedUnions then
-                    RepresentationChoice.conflicts given.ctorShapes choices (RepresentationMeets.ofFacts False (Array.map (Maybe.map .meets) facts))
-                        |> List.take 20
-                        |> List.map (describeTwoForms given.registry)
+                    twoFormsIn given.ctorShapes given.registry choices own facts
 
                 else
                     []
@@ -720,7 +1186,7 @@ representationWith rows givenConfig typeEnv unmarked =
                  else
                     Ok final
                 )
-                    |> Result.map (\checked -> ( checked, eraseReport ++ nullReport ++ tagReport ++ baselineReport ))
+                    |> Result.map (\checked -> ( ( checked, eraseReport ++ nullReport ++ tagReport ++ baselineReport ), EraseWrappers.eraseType choices.plan.erasable ))
 
             faults ->
                 Err
@@ -737,6 +1203,69 @@ type alias SourceRows =
     , homeTypes : Dict Int Mono.HomeType
     , incomplete : Set.Set Int
     }
+
+
+{-| Returns the messages for the meets whose two types `choices` hold in different forms, at most 20 of them. With `own`, only the meets that one of the
+build's own specializations is a side of are looked at (`representationBeside`).
+-}
+twoFormsIn : Mono.LayoutMap (List Mono.CtorShape) -> Mono.SpecializationRegistry -> RepresentationChoice.Choices -> Maybe (Mono.SpecId -> Bool) -> Array.Array (Maybe RepresentationChoice.Facts) -> List String
+twoFormsIn ctorShapes registry choices own facts =
+    let
+        sides : Array.Array (Maybe RepresentationMeets.NodeFacts)
+        sides =
+            case own of
+                Nothing ->
+                    Array.map (Maybe.map .meets) facts
+
+                Just isOwn ->
+                    -- Of another one only its uses of the build's own: the type of its node stays, which a use of it is compared with.
+                    Array.indexedMap
+                        (\specId maybeFacts ->
+                            case maybeFacts of
+                                Just found ->
+                                    if isOwn specId then
+                                        Just found.meets
+
+                                    else
+                                        Just { nodeType = found.meets.nodeType, uses = List.filter (\( used, _ ) -> isOwn used) found.meets.uses, meets = [] }
+
+                                Nothing ->
+                                    Nothing
+                        )
+                        facts
+    in
+    RepresentationChoice.conflicts ctorShapes choices (RepresentationMeets.ofFacts False sides)
+        |> List.take 20
+        |> List.map (describeTwoForms registry)
+
+
+{-| Returns what `representationWith` says of values in two forms when it compares every meet of the program, for a build beside rows of an earlier
+one. The graph is the one given to `representationBeside`. This is for a build that used that and then finds that something else is said of a custom
+type than the earlier build said.
+-}
+twoFormsBeside : SourceRows -> Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> List String
+twoFormsBeside rows givenConfig typeEnv unmarked =
+    let
+        ecoConfig : Config.EcoConfig
+        ecoConfig =
+            formsOfEngine givenConfig
+
+        ((Mono.MonoGraph given) as graph) =
+            withHomeTypes rows.homeTypes (LambdaFacts.markCompleteWith rows.incomplete unmarked)
+    in
+    if ecoConfig.repr.eraseWrappers || ecoConfig.repr.nullableMaybe || ecoConfig.repr.taggedUnions then
+        twoFormsIn given.ctorShapes
+            given.registry
+            (RepresentationChoice.choose ecoConfig
+                typeEnv
+                given.ctorShapes
+                (EraseWrappersRun.ctorTable (Reads.tablesOf graph) (Array.map (Maybe.andThen .ctor) rows.nodes))
+            )
+            Nothing
+            rows.nodes
+
+    else
+        []
 
 
 withHomeTypes : Dict Int Mono.HomeType -> Mono.MonoGraph -> Mono.MonoGraph
@@ -1347,11 +1876,11 @@ describeTwoForms registry m =
     let
         function : String
         function =
-            case Array.get m.spec registry.reverseMapping |> Maybe.andThen identity of
-                Just ( Mono.Global (ModuleName.Canonical _ home) name, _ ) ->
+            case Registry.globalAt m.spec registry of
+                Just (Mono.Global (ModuleName.Canonical _ home) name) ->
                     home ++ "." ++ name
 
-                Just ( Mono.Accessor field, _ ) ->
+                Just (Mono.Accessor field) ->
                     "." ++ field
 
                 Nothing ->
@@ -1362,6 +1891,4 @@ describeTwoForms registry m =
         ++ " ("
         ++ m.site
         ++ "): "
-        ++ Mono.monoTypeToElm m.a
-        ++ " and "
-        ++ Mono.monoTypeToElm m.b
+        ++ String.join " and " (Mono.monoTypesToElm [ m.a, m.b ])

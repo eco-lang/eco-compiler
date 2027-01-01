@@ -1,4 +1,4 @@
-module Compiler.Core.Id exposing (Id, toComparable, fromComparable, first, succ)
+module Compiler.Core.Id exposing (Id, toComparable, fromComparable, first, succ, advance)
 
 {-| An integer identity is easily mistaken for an identity of another kind,
 because both are plain numbers. This module gives each kind of identity a type
@@ -18,7 +18,7 @@ the ids of a kind unique is up to whoever holds the supply.
 An id can also be turned into a plain `Int` with `toComparable` and made from
 one with `fromComparable`, which accepts any number.
 
-@docs Id, toComparable, fromComparable, first, succ
+@docs Id, toComparable, fromComparable, first, succ, advance
 
 -}
 
@@ -72,3 +72,12 @@ first =
 succ : Id a -> Id a
 succ (Id n) =
     Id (n + 1)
+
+
+{-| Returns the id that is `step` steps after the given one, for supplies that
+share the numbers between them: each takes every `step`th number and starts at
+another one below `step`.
+-}
+advance : Int -> Id a -> Id a
+advance step (Id n) =
+    Id (n + step)

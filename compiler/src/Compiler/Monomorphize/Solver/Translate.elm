@@ -90,11 +90,11 @@ import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Monomorphize.Analysis as Analysis
 import Compiler.Monomorphize.KernelAbi as KernelAbi
 import Compiler.Monomorphize.LambdaFacts as LambdaFacts
-import System.Crash
 import Compiler.Monomorphize.ResolveAccessorValues as ResolveAccessorValues
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (Failure(..), Step)
 import Compiler.Monomorphize.Solver.KernelSetFacts as KernelSetFacts
 import Compiler.Monomorphize.Solver.LssInfer as LssInfer
+import Compiler.Monomorphize.Solver.MonoKeys as MonoKeys
 import Compiler.Monomorphize.Solver.PolymorphicRecursion as PolymorphicRecursion
 import Compiler.Monomorphize.Solver.Store as Store
 import Compiler.Monomorphize.Solver.Zonk as Zonk
@@ -110,6 +110,7 @@ import Hash exposing (Hashed)
 import Kv exposing (Kv)
 import Maybe.Extra as Maybe
 import Set
+import System.Crash
 
 
 {-| Returns the MonoType of `canType` as `Store.classifyDirect` reads it: the
@@ -1016,7 +1017,7 @@ translateDispatch expr s0 =
                         ( Mono.MonoAccessorValue region fieldName monoType, s1 )
 
                     else
-                        case Engine.enqueueSpec (Mono.Accessor fieldName) monoType s1 of
+                        case Engine.enqueueSpec MonoKeys.reservedFor (Mono.Accessor fieldName) monoType s1 of
                             ( specId, s2 ) ->
                                 ( Mono.MonoVarGlobal region specId monoType, s2 )
 
@@ -1142,7 +1143,6 @@ payload of an outgoing port, the tagger of an incoming one. The closure calls no
 encoder or decoder. The port is recorded with its payload type
 (`Mono.portPayloadType`). With LSS on, the lambda sets of the port's type are
 made ⊤ in the store first; the node keeps `requestedMonoType` as it is.
-
 -}
 specializePort : Bool -> ModuleName.Canonical -> Name -> Can.Type TypeIds.MVarId -> Mono.MonoType -> Mono.MonoType -> Mono.MonoType -> Step Mono.MonoNode
 specializePort incoming home name canType requestedMonoType paramType resultType s0 =
@@ -2310,22 +2310,22 @@ recordKernelArityMiss s =
 -}
 isCtorNode : TOpt.Global -> Engine.S -> Bool
 isCtorNode g s =
-    isCtor (Engine.ifaceNodeOf g s.env) s
+    isCtor (Engine.ifaceOf g s.env) s
 
 
-{-| Does what `isCtorNode` does for a global whose node is `node`.
+{-| Does what `isCtorNode` does for a global of which there is `slot`. A stub has every constructor whole.
 -}
-isCtor : Maybe (TOpt.Node TypeIds.MVarId) -> Engine.S -> Bool
-isCtor node s =
-    case node of
-        Just (TOpt.Ctor _ _ _) ->
+isCtor : Maybe Engine.Slot -> Engine.S -> Bool
+isCtor slot s =
+    case slot of
+        Just (Engine.There (TOpt.Ctor _ _ _)) ->
             True
 
-        Just (TOpt.Box _) ->
+        Just (Engine.There (TOpt.Box _)) ->
             True
 
-        Just (TOpt.Link target) ->
-            isCtor (Engine.linkedNodeOf target s.env) s
+        Just (Engine.There (TOpt.Link target)) ->
+            isCtor (Engine.slotOf target s.env) s
 
         _ ->
             False
@@ -2336,25 +2336,28 @@ tracked definition, or a recursive group.
 -}
 isBodyNode : TOpt.Global -> Engine.S -> Bool
 isBodyNode g s =
-    isBody (Engine.ifaceNodeOf g s.env) s
+    isBody (Engine.ifaceOf g s.env) s
 
 
-{-| Does what `isBodyNode` does for a global whose node is `node`.
+{-| Does what `isBodyNode` does for a global of which there is `slot`.
 -}
-isBody : Maybe (TOpt.Node TypeIds.MVarId) -> Engine.S -> Bool
-isBody node s =
-    case node of
-        Just (TOpt.Define _ _ _) ->
+isBody : Maybe Engine.Slot -> Engine.S -> Bool
+isBody slot s =
+    case slot of
+        Just (Engine.There (TOpt.Define _ _ _)) ->
             True
 
-        Just (TOpt.TrackedDefine _ _ _ _) ->
+        Just (Engine.There (TOpt.TrackedDefine _ _ _ _)) ->
             True
 
-        Just (TOpt.Cycle _ _ _ _) ->
+        Just (Engine.There (TOpt.Cycle _ _ _ _)) ->
             True
 
-        Just (TOpt.Link target) ->
-            isBody (Engine.linkedNodeOf target s.env) s
+        Just (Engine.There (TOpt.Link target)) ->
+            isBody (Engine.slotOf target s.env) s
+
+        Just (Engine.NotDecoded _) ->
+            True
 
         _ ->
             False
@@ -4402,28 +4405,28 @@ memberIdForDepth g d groundKey s0 =
                         ( Just mid, s1 )
 
             Nothing ->
-                case Engine.ifaceNodeOf g s0.env of
-                    Just (TOpt.Ctor _ _ _) ->
+                case Engine.ifaceOf g s0.env of
+                    Just (Engine.There (TOpt.Ctor _ _ _)) ->
                         case Engine.standaloneMemberIdFor (Engine.KeyCtor g) g s0 of
                             ( mid, s1 ) ->
                                 ( Just mid, s1 )
 
-                    Just (TOpt.Box _) ->
+                    Just (Engine.There (TOpt.Box _)) ->
                         case Engine.standaloneMemberIdFor (Engine.KeyCtor g) g s0 of
                             ( mid, s1 ) ->
                                 ( Just mid, s1 )
 
-                    Just TOpt.Manager ->
+                    Just (Engine.There TOpt.Manager) ->
                         ( Nothing, s0 )
 
-                    Just (TOpt.Enum _ _) ->
+                    Just (Engine.There (TOpt.Enum _ _)) ->
                         -- An enum is not a function, so its type has no head arrow to stamp.
                         ( Nothing, s0 )
 
-                    Just (TOpt.PortIncoming _) ->
+                    Just (Engine.There (TOpt.PortIncoming _)) ->
                         ( Nothing, s0 )
 
-                    Just (TOpt.PortOutgoing _) ->
+                    Just (Engine.There (TOpt.PortOutgoing _)) ->
                         ( Nothing, s0 )
 
                     Just _ ->
@@ -4549,7 +4552,7 @@ enqueueSpecStamped : TOpt.Global -> Mono.MonoType -> Engine.S -> ( Mono.SpecId, 
 enqueueSpecStamped global monoType s0 =
     case stampSelfSpine global monoType s0 of
         ( stamped, s1 ) ->
-            case Engine.enqueueSpec (toptToMonoGlobal global) stamped s1 of
+            case Engine.enqueueSpec MonoKeys.reservedFor (toptToMonoGlobal global) stamped s1 of
                 ( specId, s2 ) ->
                     ( specId, s2 )
 
@@ -5308,12 +5311,11 @@ translateLetAlone def body letCanType sTop =
                         if eligible then
                             translateNumberMultiLet name defBody body letCanType s1
 
-                        else
-                            if mayBeOpen defCanType s1 then
-                                translateOpenLet (letKey region name) name defBody defCanType body letCanType s1
+                        else if mayBeOpen defCanType s1 then
+                            translateOpenLet (letKey region name) name defBody defCanType body letCanType s1
 
-                            else
-                                translate defBody s1 |> translateValueLet name defCanType body letCanType
+                        else
+                            translate defBody s1 |> translateValueLet name defCanType body letCanType
 
         TOpt.TailDef _ name typedArgs tailBody defCanType _ ->
             case
@@ -5344,6 +5346,7 @@ expression that the group's `Let`s are around.
 
 The result is `Nothing` for a `Let` that is `Alone`. It is also `Nothing` when no member's type has a
 type variable of its own: each function then has one type, and `translateLetAlone` will do.
+
 -}
 groupOf : TOpt.Grouping -> TOpt.Def TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Engine.S -> Maybe ( List ( Name, TOpt.Expr TypeIds.MVarId ), TOpt.Expr TypeIds.MVarId )
 groupOf grouping0 def0 body0 s =
@@ -5381,6 +5384,7 @@ type it is used at in `body` or in a copy of a member.
 The body is translated first, then a copy for each recorded type, which can record further types,
 until none is new. While a member is translated its own entry is off the stack, so that a use of
 itself keeps its name, as in `buildLocalDefs`.
+
 -}
 translateGroup : List ( Name, TOpt.Expr TypeIds.MVarId ) -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
 translateGroup members body letCanType s0 =
@@ -5779,6 +5783,7 @@ The body is translated first, and each use of such a name records its type. The 
 then translated once for each combination of types that is needed: as long as the recorded types fit
 one type of the right-hand side, as they do when each name is used at one type, there is one
 copy.
+
 -}
 translateOpenDestructuring : Name -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
 translateOpenDestructuring name defBody defCanType letBody letCanType s0 =
@@ -5797,7 +5802,13 @@ translateOpenDestructuring name defBody defCanType letBody letCanType s0 =
             in
             case Engine.foldlS (placeMember members entries monoBody) [] members s1 of
                 ( placed, s2 ) ->
-                    case (if List.isEmpty placed then newCopy members s2 |> Tuple.mapFirst List.singleton else ( placed, s2 )) of
+                    case
+                        if List.isEmpty placed then
+                            newCopy members s2 |> Tuple.mapFirst List.singleton
+
+                        else
+                            ( placed, s2 )
+                    of
                         ( copies, s3 ) ->
                             case Engine.foldlS (buildCopy members entries defBody) ( [], Dict.empty ) (List.indexedMap Tuple.pair copies) s3 of
                                 ( ( wrapsRev, types ), s4 ) ->

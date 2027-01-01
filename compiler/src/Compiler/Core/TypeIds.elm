@@ -1,5 +1,5 @@
 module Compiler.Core.TypeIds exposing
-    ( MVarPh, MVarId, firstMVarId, boxedMVarId, paramMVarId, LamPh, SrcLambdaId, firstSrcLambdaId
+    ( MVarPh, MVarId, firstMVarId, boxedMVarId, paramMVarId, runMVarId, LamPh, SrcLambdaId, firstSrcLambdaId, firstRunId
     , ArrowPh, ArrowId, firstArrowId, ArrowSlot(..)
     )
 
@@ -31,7 +31,7 @@ The module also defines `ArrowSlot`, the identity field carried by every
 `Can.TLambda`, because what identity an arrow has depends on how far the
 compiler has got.
 
-@docs MVarPh, MVarId, firstMVarId, boxedMVarId, paramMVarId, LamPh, SrcLambdaId, firstSrcLambdaId
+@docs MVarPh, MVarId, firstMVarId, boxedMVarId, paramMVarId, runMVarId, LamPh, SrcLambdaId, firstSrcLambdaId, firstRunId
 @docs ArrowPh, ArrowId, firstArrowId, ArrowSlot
 
 -}
@@ -80,6 +80,25 @@ type aliases from here too.
 paramMVarId : MVarId
 paramMVarId =
     Id.fromComparable -1000000
+
+
+{-| The number from which the monomorphizer counts the type variables and the
+lambda set members that it makes itself. The ids of the program's own are below
+it (`Compiler.PreMono.AssignMVarIds`): the largest of them is about the largest
+number of arrows in one module times the number of modules, six million for this
+compiler. So "made by the run" is the question whether an id is at least this,
+and a run can count from here without knowing how many ids a module has drawn.
+-}
+firstRunId : Int
+firstRunId =
+    1099511627776
+
+
+{-| The first type variable that the monomorphizer makes, `firstRunId`.
+-}
+runMVarId : MVarId
+runMVarId =
+    Id.fromComparable firstRunId
 
 
 {-| The phantom kind that marks an `Id` as a source lambda id. It has no other

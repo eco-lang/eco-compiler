@@ -39,6 +39,7 @@ import Array
 import Compiler.Core.Name as Name
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.MonoOpt.CafHoist as CafHoist
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
@@ -627,11 +628,11 @@ report prefix hoistCfg (Mono.MonoGraph g) =
                 allCands
 
         specName sid =
-            case Array.get sid g.registry.reverseMapping |> Maybe.andThen identity of
-                Just ( Mono.Global (ModuleName.Canonical _ moduleName) n, _ ) ->
+            case Registry.globalAt sid g.registry of
+                Just (Mono.Global (ModuleName.Canonical _ moduleName) n) ->
                     moduleName ++ "." ++ Name.toElmString n
 
-                Just ( Mono.Accessor f, _ ) ->
+                Just (Mono.Accessor f) ->
                     "accessor." ++ Name.toElmString f
 
                 Nothing ->

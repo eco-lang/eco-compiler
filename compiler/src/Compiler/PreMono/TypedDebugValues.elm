@@ -1,6 +1,7 @@
 module Compiler.PreMono.TypedDebugValues exposing
     ( Metrics, emptyMetrics
     , run
+    , Tables, tablesOf, runWithTables
     )
 
 {-| `Debug.toString` and `Debug.log` need the type of the value they show to
@@ -43,6 +44,7 @@ The number in a `_dbgN` name counts up from 0 in each top-level definition.
 
 @docs Metrics, emptyMetrics
 @docs run
+@docs Tables, tablesOf, runWithTables
 
 -}
 
@@ -108,15 +110,38 @@ run :
     -> TOpt.GlobalGraph TypeIds.MVarId
     -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
 run state graph =
+    runWithTables (tablesOf graph) state graph
+
+
+{-| What the pass looks up of the whole program: what each alias names.
+-}
+type Tables
+    = Tables (Kv TOpt.Global AliasForward.Target)
+
+
+{-| Returns the tables of a program as the pass is given it. A graph that has every alias of the program is enough.
+-}
+tablesOf : TOpt.GlobalGraph TypeIds.MVarId -> Tables
+tablesOf graph =
+    case AliasForward.aliasMap graph of
+        ( aliases, _, _ ) ->
+            Tables aliases
+
+
+{-| Does what `run` does, for a graph that is the whole program or some nodes of it, with the tables of the program.
+-}
+runWithTables :
+    Tables
+    -> AssignMVarIds.GlobalMVarState
+    -> TOpt.GlobalGraph TypeIds.MVarId
+    -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
+runWithTables (Tables aliases) state graph =
     let
         (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
             graph
 
-        ( aliases, _, _ ) =
-            AliasForward.aliasMap graph
-
         ( newNodes, ctx1 ) =
-            Dict.mapAccumL (\_ _ node c -> rewriteNode { c | fresh = 0 } node)
+            Dict.mapAccumL (\_ g node c -> rewriteNode { c | state = AssignMVarIds.enter g c.state, fresh = 0 } node)
                 { state = state, fresh = 0, metrics = emptyMetrics, aliases = aliases }
                 nodes
     in

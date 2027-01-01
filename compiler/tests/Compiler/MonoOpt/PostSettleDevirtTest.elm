@@ -448,6 +448,7 @@ registryOf entries =
     , reverseMapping = Array.fromList entries
     , countByGlobal = Kv.empty
     , lambdaPlaces = Dict.empty
+    , unfiled = Array.empty
     , unitModules = Dict.empty
     , symbols = Array.empty
     }

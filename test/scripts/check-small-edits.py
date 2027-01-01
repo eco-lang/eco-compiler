@@ -26,7 +26,13 @@ cases.json has for each case, besides `edit` (a list of file, old text, new text
   knownFailWith  the same for one value of --facts only: a dict from the value to what goes wrong with it
   parts      the largest number of parts that the prediction may name for the edit and for the edit taken back
   main       the file of the main module under src, when it is not A.elm
+  kernelPackage  the package that the program's modules are to belong to (`--kernel-package`), so that they may have kernel functions and effect managers
   givesUp    reasons for which the partial run (--facts partial, --facts skip) may give up on this case, beside too-many. Any other fails the case
+  joinsMore  parts that may join in the partial run and not in the prediction from the finished facts. Any other that does fails the case
+  rounds     how many rounds the run on parts takes (--facts partial, --facts skip) in each build. With more or fewer the case fails
+  noStateFile  the settings of the case turn the state file off (`SpecState.modeFor`): with --state-file, a build that leaves one is wrong
+  noCaches   the settings of the case turn off the state file and the fragment cache: a build that takes something from them is wrong
+  decodesForNames  each build after an edit has to decode a function body for the names of members (`decodedForNames` of the line STATE)
   smoke      the case is one of the smoke set (--smoke): about 40 cases that between them show every rule, every kind of join and every reason for
              making everything that a case of the corpus reaches. A case that a longer run finds wrong and the smoke set did not joins it
 
@@ -177,6 +183,9 @@ def check(args, name, folder, case):
     with open(os.path.join(folder, "elm.json"), encoding="utf-8") as f:
         elm_json = f.read()
     site = common.Site(args.eco, os.path.join(args.out, name), elm_json, case.get("config"), case.get("debug", False), args.state_payload, args.require, case.get("main", "A.elm"))
+    site.kernel_package = case.get("kernelPackage")
+    site.no_state_file = case.get("noStateFile", False)
+    site.no_caches = case.get("noCaches", False)
     level, fails = case.get("expect"), case.get("fails", False)
     results, kept = {}, False
     # The mode reverse starts from other caches than the others, so it comes last.
@@ -198,7 +207,8 @@ def check(args, name, folder, case):
             steps = [(step, files, expect, False) for step, files, expect in steps_of(mode, base, edited, later, level)]
         for i, (step, files, expect, failing) in enumerate([] if wrong else steps, 1):
             # After a failed first build there may be nothing to take.
-            found = site.step(f"{mode}-{i}", files, expect, cold=fails and mode == "reverse", fails=failing, parts=case.get("parts") if mode in ("edit", "reverse") else None, gives_up=case.get("givesUp", ()))
+            found = site.step(f"{mode}-{i}", files, expect, cold=fails and mode == "reverse", fails=failing, parts=case.get("parts") if mode in ("edit", "reverse") else None, gives_up=case.get("givesUp", ()), joins_more=case.get("joinsMore", ()), rounds=case.get("rounds"),
+                              decodes_for_names=case.get("decodesForNames", False) and mode != "comments")
             wrong += [f"step {i} ({step}): {w}" for w in found]
             if found:
                 break
@@ -240,6 +250,7 @@ def main():
     ap.add_argument("--state-file", action="store_true", help="also compare the solver's state file")
     ap.add_argument("--facts", choices=["off", "on", "predict", "verify", "partial", "skip"], help="build with this value of names.facts, and also compare the facts for the next build (not with off, which has none)")
     ap.add_argument("--facts-most", type=int, help="the value of names.factsMost; 0 takes away the limit on how much of the program a prediction or a partial run looks at")
+    ap.add_argument("--loop-check", type=int, help="the value of test.loopCheck: 8192, 16384 or 24576 leave a third of the types out of the graph of the monomorphizer, so that the later steps have to ask for them")
     ap.add_argument("--require", choices=["none", "expect"], default="none", help="expect: the counters must show what a case expects")
     ap.add_argument("--keep", action="store_true", help="keep the folders of the cases that pass")
     ap.add_argument("--corpus", metavar="DIR", help="the cases of DIR, a folder with a cases.json and a folder for each case, in place of those of the repository")
@@ -250,10 +261,15 @@ def main():
     ap.add_argument("--write-references", metavar="FILE", help="write what the clean builds of the cases that pass left to FILE")
     ap.add_argument("cases", nargs="*")
     ap.add_argument("--build", choices=["optimized", "dev"], default="optimized", help="the build mode of every build")
+    ap.add_argument("--stub-check", action="store_true", help="build with test.stubCheck: a stub, the definitions file of the build before and the bodies have to say the same")
+    ap.add_argument("--bodies", choices=["default", "on", "off"], default="default", help="the value of names.bodiesOnDemand: whether a warm build leaves function bodies undecoded; by default it goes by --facts. A build that is to have them all and does not fails, and so does a run in which none left any though it may")
     args = ap.parse_args()
     common.BUILD_MODE = args.build
     common.FACTS = args.facts
     common.FACTS_MOST = args.facts_most
+    common.LOOP_CHECK = args.loop_check
+    common.STUB_CHECK = args.stub_check
+    common.BODIES = {"default": None, "on": True, "off": False}[args.bodies]
     args.eco = os.path.abspath(args.eco)
     args.modes = args.modes.split(",")
     if not set(args.modes) <= set(MODES):
@@ -324,6 +340,15 @@ def main():
     for mode in args.modes:
         t = totals[mode]
         print(f"{mode}: {t['passed']} passed, {t['failed']} failed, {t['known']} known failures")
+    if args.stub_check:
+        counts = common.STUB_COUNTS
+        print("stub check: compared what was stored in " + str(counts.get("builds", 0)) + " builds: " + ", ".join(f"{k}={n}" for k, n in counts.items() if k != "builds"))
+        if args.state_file and not counts.get("builds"):
+            failed = failed + ["(nothing stored was compared)"]
+    bodies = common.BODIES_COUNTS
+    print(f"function bodies: left in the files in {bodies['left']} builds, all decoded in {bodies['settings']} by the settings and in {bodies['other']} for another reason")
+    if common.ASK_FOR_LEFT_BODIES and bodies["wanted"] and not bodies["left"]:
+        failed = failed + ["(no build left a function body in its file)"]
     print(f"small-edits: {'FAIL' if failed else 'PASS'}, {len(chosen)} cases, {len(failed)} failed, {time.time() - began:.0f} s" + (f": {', '.join(failed)}" if failed else ""))
     return 1 if failed else 0
 
